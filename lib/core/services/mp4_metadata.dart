@@ -1,18 +1,46 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-/// Removes the metadata video_compress carries over from the source clip.
-///
-/// Android's muxer rewrites the GPS fix as `moov/udta/©xyz`; AVFoundation
-/// copies location and camera keys into `moov/meta` and `moov/udta`. Rather
-/// than rebuild the file, every `udta` and `meta` box directly inside `moov`
-/// is renamed to `free`, in place: only its four type bytes change, every
-/// size and chunk offset in the file stays as it was, and players skip `free`
-/// boxes by definition. So this cannot corrupt a clip. The one thing it can do
-/// wrong is doubt the file, in which case it throws [FormatException] having
-/// written nothing.
-///
-/// Returns how many boxes were renamed.
+/// Read only the movie header, even if it follows gigabytes of media data.
+/// Some QuickTime clips have no ftyp box. Unknown durations can still be
+/// transcoded and the upload queue always checks the actual output size.
+Future<Duration> movieDuration(File file) async {
+  try {
+    final raf = await file.open();
+    try {
+      final top = await _boxes(raf, 0, await raf.length());
+      final moov = top.firstWhere((b) => b.type == 'moov');
+      final children = await _boxes(raf, moov.body, moov.end);
+      final mvhd = children.firstWhere((b) => b.type == 'mvhd');
+      if (mvhd.end - mvhd.body < 20) return Duration.zero;
+      await raf.setPosition(mvhd.body);
+      final data = ByteData.sublistView(await raf.read(32));
+      if (data.lengthInBytes < 20) return Duration.zero;
+      final version = data.getUint8(0);
+      if (version > 1 ||
+          (version == 1 &&
+              (mvhd.end - mvhd.body < 32 || data.lengthInBytes < 32))) {
+        return Duration.zero;
+      }
+      final scale = data.getUint32(version == 1 ? 20 : 12);
+      final ticks = version == 1 ? data.getUint64(24) : data.getUint32(16);
+      if (scale == 0 || ticks <= 0 || (version == 0 && ticks == 0xffffffff)) {
+        return Duration.zero;
+      }
+      return Duration(milliseconds: (ticks / scale * 1000).round());
+    } finally {
+      await raf.close();
+    }
+  } on Exception {
+    return Duration.zero;
+  } on StateError {
+    return Duration.zero; // Missing moov or mvhd.
+  }
+}
+
+/// Erase location and camera metadata in moov/udta and moov/meta. Keeping
+/// the box sizes preserves chunk offsets. Renaming alone would leave the
+/// original GPS coordinates readable in the public file.
 Future<int> stripMp4Metadata(File file) async {
   // append: read and write without truncating; every op sets its position.
   final raf = await file.open(mode: FileMode.append);
@@ -30,6 +58,14 @@ Future<int> stripMp4Metadata(File file) async {
       if (box.type != 'udta' && box.type != 'meta') continue;
       await raf.setPosition(box.start + 4);
       await raf.writeFrom('free'.codeUnits);
+      await raf.setPosition(box.body);
+      var remaining = box.end - box.body;
+      final zeros = Uint8List(remaining.clamp(0, 65536));
+      while (remaining > 0) {
+        final count = remaining.clamp(0, zeros.length);
+        await raf.writeFrom(zeros, 0, count);
+        remaining -= count;
+      }
       renamed++;
     }
     return renamed;

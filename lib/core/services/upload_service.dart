@@ -377,7 +377,9 @@ class UploadService {
       throw const MediaProcessingException('This item is no longer available');
     }
     final asset =
-        isDesktop ? fileAsset(assetId) : await AssetEntity.fromId(assetId);
+        isDesktop
+            ? await readFileAsset(assetId)
+            : await AssetEntity.fromId(assetId);
     if (asset == null) {
       // The user deleted it from their gallery after queueing.
       throw const MediaProcessingException(

@@ -24,10 +24,13 @@ final mvhd = box('mvhd', [List.filled(100, 0)]);
 final gps = box('©xyz', ['+12.9716+077.5946/'.codeUnits]);
 final mdat = box('mdat', [List.filled(64, 7)]);
 
-/// [bytes] with the four type bytes of the box at [offset] replaced by `free`.
-Uint8List freed(Uint8List bytes, int offset) =>
-    Uint8List.fromList(bytes)
-      ..setRange(offset + 4, offset + 8, 'free'.codeUnits);
+/// Only the metadata type and payload change. Sizes and offsets stay put.
+Uint8List freed(Uint8List bytes, int offset) {
+  final size = ByteData.sublistView(bytes).getUint32(offset);
+  return Uint8List.fromList(bytes)
+    ..setRange(offset + 4, offset + 8, 'free'.codeUnits)
+    ..fillRange(offset + 8, offset + size, 0);
+}
 
 void main() {
   late File file;
@@ -36,6 +39,29 @@ void main() {
     addTearDown(() => tmp.delete(recursive: true));
     file = File(p.join(tmp.path, 'clip.mp4'));
   });
+
+  for (final version in [0, 1]) {
+    test(
+      'reads version $version movie duration following media data',
+      () async {
+        final header = ByteData(32)..setUint8(0, version);
+        if (version == 0) {
+          header.setUint32(12, 600);
+          header.setUint32(16, 1500);
+        } else {
+          header.setUint32(20, 600);
+          header.setUint64(24, 1500);
+        }
+        file.writeAsBytesSync([
+          ...mdat,
+          ...box('moov', [
+            box('mvhd', [header.buffer.asUint8List()]),
+          ]),
+        ]);
+        expect(await movieDuration(file), const Duration(milliseconds: 2500));
+      },
+    );
+  }
 
   test(
     "Android's moov/udta/©xyz becomes free and nothing else moves",

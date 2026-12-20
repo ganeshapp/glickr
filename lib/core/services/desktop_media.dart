@@ -10,79 +10,93 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:photo_manager_image_provider/photo_manager_image_provider.dart';
 
 import '../platform.dart';
+import 'desktop_video.dart';
+import 'mp4_metadata.dart';
 
-// On a desktop the "gallery" is a folder the user picks, not a photo library
-// (a Mac's Photos app is usually empty; Linux has none). Desktop uploads
-// photos only, re-encoded in pure Dart; everything that differs is in here.
-
-/// What the folder scan accepts. HEIC - what Photos exports by default - only
-/// where it can be converted: package:image has no HEIC decoder, but every
-/// Mac ships sips, which does.
-Set<String> get _photoExtensions => {
+// Both entry points use the same extension list. HEIC needs macOS's sips.
+const _videoExtensions = {'.mp4', '.mov', '.m4v'};
+Set<String> get _mediaExtensions => {
   '.jpg',
   '.jpeg',
   '.png',
   '.webp',
   if (isMacOS) ...['.heic', '.heif'],
+  ..._videoExtensions,
 };
 
-/// For copy that lists what [pickPhotoFolder] will show.
-String get photoFormats =>
-    isMacOS ? 'JPEG, PNG, WebP or HEIC' : 'JPEG, PNG or WebP';
+String get mediaFormats =>
+    'JPEG, PNG, WebP${isMacOS ? ', HEIC' : ''}, MP4, MOV or M4V';
 
 bool _isHeic(String path) {
   final ext = p.extension(path).toLowerCase();
   return ext == '.heic' || ext == '.heif';
 }
 
-/// A picked file standing in for a gallery asset: the id is its absolute path
-/// and only id and type mean anything. Never hand one to a photo_manager API -
-/// [assetThumbnail] and [assetSourceFile] are the places that would.
-AssetEntity fileAsset(String path) =>
-    AssetEntity(id: path, typeInt: AssetType.image.index, width: 0, height: 0);
+/// Desktop queue entries persist only the path, so infer the type again
+/// when staging a resumed upload. Never pass a file id to photo_manager.
+AssetEntity fileAsset(String path, {int duration = 0}) => AssetEntity(
+  id: path,
+  typeInt:
+      _videoExtensions.contains(p.extension(path).toLowerCase())
+          ? AssetType.video.index
+          : AssetType.image.index,
+  width: 0,
+  height: 0,
+  duration: duration,
+);
 
-ImageProvider assetThumbnail(AssetEntity asset, int size) =>
-    isDesktop
-        ? ResizeImage(FileImage(File(asset.id)), width: size)
-        : AssetEntityImageProvider(
-          asset,
-          isOriginal: false,
-          thumbnailSize: ThumbnailSize.square(size),
-        );
+Future<AssetEntity> readFileAsset(String path) async {
+  if (!_videoExtensions.contains(p.extension(path).toLowerCase())) {
+    return fileAsset(path);
+  }
+  final duration = await movieDuration(File(path));
+  return fileAsset(path, duration: (duration.inMilliseconds / 1000).ceil());
+}
+
+ImageProvider assetThumbnail(AssetEntity asset, int size) {
+  if (isDesktop) {
+    if (asset.type == AssetType.video) return DesktopVideoPoster(asset.id);
+    return ResizeImage(FileImage(File(asset.id)), width: size);
+  }
+  return AssetEntityImageProvider(
+    asset,
+    isOriginal: false,
+    thumbnailSize: ThumbnailSize.square(size),
+  );
+}
 
 Future<File?> assetSourceFile(AssetEntity asset) async =>
     isDesktop ? File(asset.id) : await asset.originFile;
 
-/// Accept regular photo files in drop order, once each. Folders and videos
-/// stay outside the desktop photo pipeline.
-Future<List<AssetEntity>> droppedPhotoAssets(Iterable<String> paths) async {
+/// Accept regular media files in drop order, once each.
+Future<List<AssetEntity>> droppedMediaAssets(Iterable<String> paths) async {
   final accepted = <AssetEntity>[];
   final seen = <String>{};
   for (final path in paths) {
     final normalized = p.normalize(p.absolute(path));
     if (!seen.add(normalized) ||
-        !_photoExtensions.contains(p.extension(normalized).toLowerCase())) {
+        !_mediaExtensions.contains(p.extension(normalized).toLowerCase())) {
       continue;
     }
     if (await FileSystemEntity.type(normalized) == FileSystemEntityType.file) {
-      accepted.add(fileAsset(normalized));
+      accepted.add(await readFileAsset(normalized));
     }
   }
   return accepted;
 }
 
-/// The desktop "gallery": the photos in a folder the user picks, by file name.
+/// The desktop "gallery": the media in a folder the user picks, by file name.
 /// Null when the dialog is cancelled.
-Future<List<AssetEntity>?> pickPhotoFolder() async {
+Future<List<AssetEntity>?> pickMediaFolder() async {
   final dir = await FileSelectorPlatform.instance.getDirectoryPathWithOptions(
     const FileDialogOptions(confirmButtonText: 'Use folder'),
   );
   if (dir == null) return null;
   final paths = [
     for (final f in Directory(dir).listSync().whereType<File>())
-      if (_photoExtensions.contains(p.extension(f.path).toLowerCase())) f.path,
+      if (_mediaExtensions.contains(p.extension(f.path).toLowerCase())) f.path,
   ]..sort();
-  return [for (final path in paths) fileAsset(path)];
+  return [for (final path in paths) await readFileAsset(path)];
 }
 
 /// JPEG at [target], long edge capped at [maxEdge] (never upscaled), EXIF

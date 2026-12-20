@@ -145,8 +145,8 @@ class AboutScreen extends StatelessWidget {
               title: 'Limitations',
               children: [
                 _Bullet(
-                  'No iOS or Windows build. On macOS and Linux, uploads are '
-                  'photos only - use the phone for videos.',
+                  'On macOS and Linux, choose a folder or drop MP4, MOV or M4V '
+                  'videos. Linux needs FFmpeg for video uploads.',
                 ),
                 _Bullet(
                   'Album repos have to be public. Media is fetched straight '

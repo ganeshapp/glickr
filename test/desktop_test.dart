@@ -184,6 +184,25 @@ void main() {
       expect(state.assets.map((a) => p.basename(a.id)), ['a.png', 'b.JPG']);
     });
 
+    for (final platform in [TargetPlatform.macOS, TargetPlatform.linux]) {
+      test('$platform shows video-only folders in filename order', () async {
+        runAs(platform);
+        for (final name in ['b.MOV', 'a.mp4', 'c.m4v', 'skip.txt']) {
+          File(p.join(tmp.path, name)).createSync();
+        }
+        selector.answer = tmp.path;
+        await container.read(galleryNotifierProvider.notifier).requestAndLoad();
+        final state = container.read(galleryNotifierProvider);
+        expect(state.error, isNull);
+        expect(state.assets.map((a) => p.basename(a.id)), [
+          'a.mp4',
+          'b.MOV',
+          'c.m4v',
+        ]);
+        expect(state.assets.map((a) => a.type), everyElement(AssetType.video));
+      });
+    }
+
     test('cancelling the dialog keeps the folder already showing', () async {
       File(p.join(tmp.path, 'a.jpg')).writeAsStringSync('');
       selector.answer = tmp.path;
@@ -196,7 +215,7 @@ void main() {
       expect(container.read(galleryNotifierProvider).assets, hasLength(1));
     });
 
-    test('a folder with no usable photos says why', () async {
+    test('a folder with no usable files says why', () async {
       File(p.join(tmp.path, 'IMG_0001.HEIC')).writeAsStringSync('');
       selector.answer = tmp.path;
 
@@ -204,7 +223,10 @@ void main() {
 
       final state = container.read(galleryNotifierProvider);
       expect(state.assets, isEmpty);
-      expect(state.error, 'That folder has no JPEG, PNG or WebP photos.');
+      expect(
+        state.error,
+        'That folder has no JPEG, PNG, WebP, MP4, MOV or M4V files.',
+      );
     });
 
     test('macOS lists HEIC too, since sips can convert it', () async {

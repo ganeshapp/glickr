@@ -31,6 +31,9 @@ jobs:
       - name: Analyze
         run: flutter analyze
 
+      - name: Install FFmpeg for the desktop video tests
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Test
         run: flutter test
 

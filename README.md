@@ -120,9 +120,9 @@ Every GitHub release has desktop downloads next to the APKs.
 sudo apt install ./glickr-<version>-linux-x64.deb   # apt, not dpkg -i, so dependencies come too
 ```
 
-Elsewhere, extract `glickr-<version>-linux-x64.tar.gz` and run `glickr/glickr` (needs GTK 3
-and libsecret). Staying signed in needs a Secret Service keyring - GNOME Keyring, which Ubuntu
-ships, or KWallet on KDE. Without one, glickr can't store your token.
+Elsewhere, extract `glickr-<version>-linux-x64.tar.gz` and run `glickr/glickr` (needs GTK 3,
+libsecret and FFmpeg with libx264 for video uploads). Staying signed in needs a Secret Service
+keyring like GNOME Keyring on Ubuntu or KWallet on KDE. Without one, glickr can't store your token.
 
 **macOS** 10.15 or newer, Apple silicon or Intel: open `glickr-<version>-macos.dmg` and drag
 glickr to Applications. The app is not notarized, so the first launch says Apple could not verify
@@ -138,13 +138,14 @@ keychain "Always Allow" for glickr's sign-in item (there is only one).
 
 **What differs on desktop:**
 
-- **Drag and drop** photo files onto the album list or an open album, then review before uploading.
-- **Choose folder** replaces the phone's gallery on both desktops: it fills the grid with that
-  folder's JPEG, PNG and WebP photos - and on macOS HEIC, converted with the system's `sips` -
-  and the order you pick them still decides the filenames. Desktop uploads photos only; use the
-  phone for videos.
-- **Linux** cannot play video: a video in an album opens in your default player instead of inside
-  glickr, has no poster frame in the grid, and **Share** becomes **Open**.
+- **Drag and drop** photos and videos onto the album list or an open album. Review the selection
+  before uploading. You can also use **Add media** to choose a folder.
+- Both desktops accept JPEG, PNG and WebP photos and MP4, MOV and M4V videos. macOS also accepts
+  HEIC and HEIF photos. You can mix videos with photos or upload videos on their own.
+- Videos are converted locally to MP4 using the selected quality preset. macOS uses Apple's
+  built-in encoder. On Ubuntu, installing the DEB with apt also installs FFmpeg.
+- **Linux** opens published videos in your default player. Local clips show thumbnails during
+  selection and review. Published videos use a play icon in the album grid.
 - In the viewer, ← and → page and Esc closes. The album list has a Refresh button, and a
   right-click on an album or a photo does what a long-press does on the phone.
 
@@ -218,7 +219,7 @@ them for an existing tag, run that workflow by hand from the Actions tab.
 
 ## Limitations
 
-- No iOS or Windows build. On macOS and Linux, uploads are photos only.
+- No iOS or Windows build.
 - Album repos must be public, so anything you upload is readable by anyone with the link.
 - GitHub Pages publishes at most 1 GB per site. glickr estimates size from current branch files and
   pauses uploads at a conservative safety threshold. The built site can differ in size; the meter

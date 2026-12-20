@@ -56,7 +56,7 @@ Section: graphics
 Priority: optional
 Architecture: amd64
 Maintainer: ganeshapp <ganeshapp@users.noreply.github.com>
-Depends: $DEPS
+Depends: $DEPS, ffmpeg
 Recommends: gnome-keyring
 Description: $SUMMARY
  Staying signed in needs a Secret Service keyring (GNOME Keyring or KWallet).

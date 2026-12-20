@@ -101,7 +101,7 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
     if (!mounted) return;
     if (widget.droppedAssets != null) {
       final assets = widget.droppedAssets!;
-      ref.read(galleryNotifierProvider.notifier).loadDroppedPhotos(assets);
+      ref.read(galleryNotifierProvider.notifier).loadDroppedMedia(assets);
       setState(() {
         _resolvingAccess = false;
         _selected.addAll(assets);
@@ -299,7 +299,7 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
   Widget _title(GalleryState state) {
     final bucket = state.activeBucket;
     if (bucket == null || state.buckets.isEmpty) {
-      return const Text('Add photos');
+      return Text(isDesktop ? 'Add media' : 'Add photos');
     }
 
     return PopupMenuButton<AssetPathEntity>(
@@ -343,8 +343,8 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
     if (isDesktop && state.assets.isEmpty) {
       return EmptyState(
         icon: Icons.folder_open_rounded,
-        title: 'Choose a folder of photos',
-        body: state.error ?? 'glickr reads $photoFormats.',
+        title: 'Choose a folder of photos or videos',
+        body: state.error ?? 'glickr reads $mediaFormats.',
         action: ElevatedButton(
           onPressed: _load,
           child: const Text('Choose folder'),
@@ -465,7 +465,7 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              "Photos upload in the order you pick them - that's the order "
+              "Files upload in the order you pick them - that's the order "
               "they'll appear.",
               style: context.textTheme.bodySmall,
             ),
@@ -714,7 +714,10 @@ class _AssetTile extends StatelessWidget {
                 bottom: 4,
                 child: VideoBadge(
                   size: 20,
-                  duration: formatDuration(asset.videoDuration),
+                  duration:
+                      asset.duration > 0
+                          ? formatDuration(asset.videoDuration)
+                          : null,
                 ),
               ),
             Positioned(top: 4, right: 4, child: _OrderBadge(order: order)),

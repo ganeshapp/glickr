@@ -144,7 +144,7 @@ class GalleryNotifier extends _$GalleryNotifier {
     }
   }
 
-  void loadDroppedPhotos(List<AssetEntity> assets) {
+  void loadDroppedMedia(List<AssetEntity> assets) {
     _restartPaging();
     state = GalleryState(
       access: GalleryAccess.granted,
@@ -158,16 +158,16 @@ class GalleryNotifier extends _$GalleryNotifier {
   /// Cancelling the dialog keeps whatever is already showing.
   Future<void> _loadFolder() async {
     try {
-      final assets = await pickPhotoFolder();
+      final assets = await pickMediaFolder();
       if (assets == null) return;
       state = GalleryState(
         access: GalleryAccess.granted,
         assets: assets,
         hasMore: false,
-        // Say why, or an iPhone export (HEIC on Linux, MOV) looks like a
+        // Say why, or an iPhone export (HEIC on Linux) looks like a
         // failed pick.
         error:
-            assets.isEmpty ? 'That folder has no $photoFormats photos.' : null,
+            assets.isEmpty ? 'That folder has no $mediaFormats files.' : null,
       );
     } catch (e) {
       state = state.copyWith(error: e.toString());

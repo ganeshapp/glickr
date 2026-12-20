@@ -12,6 +12,7 @@ import '../models/app_config.dart';
 import '../platform.dart';
 import '../utils/album_conventions.dart';
 import 'desktop_media.dart';
+import 'desktop_video.dart';
 import 'mp4_metadata.dart';
 
 /// Concrete numbers behind Low / Medium / High.
@@ -25,7 +26,9 @@ class PresetSpec {
   /// the SHORT edge only, so a 16:9 clip at "medium" comes out 1136x640 -
   /// more pixels than 720p.
   final VideoQuality videoQuality;
-  final String videoLabel;
+  final int videoWidth;
+  final int videoHeight;
+  String get videoLabel => '${videoWidth}x$videoHeight';
 
   /// Rough output rate, MiB per minute, used for the size projection shown
   /// before a transcode starts.
@@ -38,7 +41,8 @@ class PresetSpec {
     required this.imageMaxEdge,
     required this.jpegQuality,
     required this.videoQuality,
-    required this.videoLabel,
+    required this.videoWidth,
+    required this.videoHeight,
     required this.videoMibPerMinute,
     required this.imageBytesPerPixel,
   });
@@ -102,7 +106,8 @@ class MediaPipelineService {
       imageMaxEdge: 1024,
       jpegQuality: 75,
       videoQuality: VideoQuality.Res640x480Quality,
-      videoLabel: '640x480',
+      videoWidth: 640,
+      videoHeight: 480,
       videoMibPerMinute: 8.3,
       imageBytesPerPixel: 0.126,
     ),
@@ -110,7 +115,8 @@ class MediaPipelineService {
       imageMaxEdge: 1600,
       jpegQuality: 85,
       videoQuality: VideoQuality.Res960x540Quality,
-      videoLabel: '960x540',
+      videoWidth: 960,
+      videoHeight: 540,
       videoMibPerMinute: 16.9,
       imageBytesPerPixel: 0.145,
     ),
@@ -118,7 +124,8 @@ class MediaPipelineService {
       imageMaxEdge: 1600,
       jpegQuality: 92,
       videoQuality: VideoQuality.Res1280x720Quality,
-      videoLabel: '1280x720',
+      videoWidth: 1280,
+      videoHeight: 720,
       videoMibPerMinute: 29.1,
       imageBytesPerPixel: 0.19,
     ),
@@ -155,6 +162,7 @@ class MediaPipelineService {
   /// no reset and cannot leak across runs.
   int _cancelEpoch = 0;
   bool _videoInFlight = false;
+  final _desktopEncoder = DesktopVideoEncoder();
 
   bool get isCompressingVideo => _videoInFlight;
 
@@ -272,10 +280,12 @@ class MediaPipelineService {
     bool isCancelled() => _cancelEpoch != epoch;
 
     final spec = specFor(preset);
-    final source = await asset.originFile;
+    final source = await assetSourceFile(asset);
     if (source == null || !await source.exists()) {
-      throw const MediaProcessingException(
-        "Couldn't read this video from your gallery",
+      throw MediaProcessingException(
+        isDesktop
+            ? "Couldn't read this video - it may have been moved or deleted"
+            : "Couldn't read this video from your gallery",
       );
     }
 
@@ -298,6 +308,76 @@ class MediaPipelineService {
     }
     _videoInFlight = true;
 
+    final moved = File(targetPath);
+    var complete = false;
+    try {
+      if (isDesktop) {
+        try {
+          await _desktopEncoder.encode(
+            source: source.absolute.path,
+            output: moved.absolute.path,
+            width: spec.videoWidth,
+            height: spec.videoHeight,
+            // The estimated rate includes the 96 kb/s audio stream.
+            bitrateKbps:
+                (spec.videoMibPerMinute * 1024 * 1024 * 8 / 60000).round() - 96,
+            duration: asset.videoDuration,
+            isCancelled: isCancelled,
+            onProgress: onProgress,
+          );
+        } on ProcessException {
+          throw MediaProcessingException(
+            isLinux
+                ? "Couldn't start FFmpeg. Install the ffmpeg package and retry."
+                : "Couldn't start the Mac video converter",
+          );
+        } on FormatException catch (e) {
+          throw MediaProcessingException(e.message);
+        }
+      } else {
+        await _compressMobile(
+          source,
+          spec,
+          targetPath,
+          isCancelled,
+          onProgress,
+        );
+      }
+      if (isCancelled()) throw const MediaProcessingException('Cancelled');
+
+      // Apply the same final metadata check to every encoder's output.
+      // A clip we cannot check must never reach the public repo.
+      try {
+        await stripMp4Metadata(moved);
+      } catch (_) {
+        throw const MediaProcessingException(
+          "Couldn't remove this video's location data, so it wasn't uploaded",
+        );
+      }
+      final bytes = await moved.length();
+      if (isCancelled()) throw const MediaProcessingException('Cancelled');
+      complete = true;
+      return ProcessedMedia(
+        file: moved,
+        bytes: bytes,
+        sourceBytes: sourceBytes,
+        isVideo: true,
+      );
+    } on FileSystemException {
+      throw const MediaProcessingException("Couldn't save the converted video");
+    } finally {
+      _videoInFlight = false;
+      if (!complete) await moved.delete().catchError((_) => moved);
+    }
+  }
+
+  Future<void> _compressMobile(
+    File source,
+    PresetSpec spec,
+    String targetPath,
+    bool Function() isCancelled,
+    void Function(double)? onProgress,
+  ) async {
     Subscription? subscription;
     if (onProgress != null) {
       subscription = VideoCompress.compressProgress$.subscribe((progress) {
@@ -323,57 +403,16 @@ class MediaPipelineService {
         // A bare null. Both onTranscodeFailed and onTranscodeCanceled report
         // success(null), so with the epoch unmoved this is a real failure.
         // Whatever partial output it left has a name only the plugin knows,
-        // so its cache folder is the only handle on it. (On Android, the only
-        // platform that transcodes, that folder is the app's own; on macOS it
-        // would be the user's shared temp dir.)
+        // so clear the Android plugin's app-private cache.
         await VideoCompress.deleteAllCache().catchError((_) => false);
         throw const MediaProcessingException(
           "This video's format couldn't be converted",
         );
       }
 
-      final File moved;
-      try {
-        moved = await compressed.copy(targetPath);
-      } on FileSystemException catch (e) {
-        // The staging directory can vanish underneath a transcode - cancelling
-        // a batch deletes it - and File.copy does not recreate parents. This
-        // has to surface as a per-item MediaProcessingException: any other
-        // exception type escapes the caller's per-item handler and is treated
-        // as a batch-level failure, which re-persists the batch the user just
-        // cancelled.
-        throw MediaProcessingException(
-          kDebugMode
-              ? "Couldn't save the converted video ($e)"
-              : "Couldn't save the converted video",
-        );
-      }
-      // The plugin carries the source's metadata over - Android's muxer
-      // rewrites the GPS fix, AVFoundation copies every key - and a public
-      // repo keeps a clip's location forever. Photos get their EXIF stripped;
-      // this is the video equivalent, and a clip it cannot vouch for is not
-      // uploaded. Whatever the stripper threw - a FormatException is its
-      // verdict, anything else is this item's problem too, not the batch's.
-      try {
-        await stripMp4Metadata(moved);
-      } catch (_) {
-        await moved.delete().catchError((_) => moved);
-        throw const MediaProcessingException(
-          "Couldn't remove this video's location data, so it wasn't uploaded",
-        );
-      }
-      final bytes = await moved.length();
-      return ProcessedMedia(
-        file: moved,
-        bytes: bytes,
-        sourceBytes: sourceBytes,
-        isVideo: true,
-      );
+      await compressed.copy(targetPath);
     } finally {
       subscription?.unsubscribe();
-      _videoInFlight = false;
-      // Only this run's output, not deleteAllCache: the plugin's folder is
-      // $TMPDIR/video_compress on macOS, shared with every app using it.
       final output = info?.file;
       if (output != null) await output.delete().catchError((_) => output);
     }
@@ -389,7 +428,11 @@ class MediaPipelineService {
   Future<void> cancelVideo() async {
     _cancelEpoch++;
     if (!_videoInFlight) return;
-    await VideoCompress.cancelCompression();
+    if (isDesktop) {
+      _desktopEncoder.cancel();
+    } else {
+      await VideoCompress.cancelCompression();
+    }
   }
 
   /// Projected output size for a video of [duration] at [preset].

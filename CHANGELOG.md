@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 — 2026-12-21
+
+- Add MP4, MOV and M4V videos on macOS and Linux. Choose a folder or drop files on the album list or an open album.
+- Review video thumbnails and durations alongside photos. Videos use the selected quality preset and the existing 40 MB limit.
+- Convert videos locally with Apple's built-in encoder on macOS and FFmpeg on Linux. The DEB installs FFmpeg through apt.
+- Erase the contents of MP4 location metadata boxes on new uploads across all platforms.
+
 ## 1.2.0 — 2026-10-24
 
 - Drop photo files into the desktop album list or an open album. Photos enter the existing selection and upload review flow.

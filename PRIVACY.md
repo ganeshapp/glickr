@@ -61,8 +61,8 @@ account.
   implies, and **EXIF metadata - including GPS location, camera model and
   timestamps - is stripped**. The EXIF orientation tag is baked into the pixels
   first, so a rotated photo still appears the right way up.
-- Videos are re-encoded to MP4 and capped at 40 MB each. The re-encoder keeps
-  the source's container metadata, so glickr then blanks the `udta` and `meta`
+- Videos are re-encoded to MP4 and capped at 40 MB each. After conversion,
+  glickr blanks the `udta` and `meta`
   boxes of the MP4 - where phones write the GPS fix and camera details - and
   refuses to upload a clip it could not do that to.
 - Files are renamed to a four-digit sequence number in the order you selected

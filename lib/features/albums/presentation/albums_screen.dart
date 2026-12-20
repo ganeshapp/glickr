@@ -16,7 +16,7 @@ import '../../../core/utils/external_url.dart';
 import '../../../core/utils/relative_time.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/deployment_banner.dart';
-import '../../../core/widgets/desktop_photo_drop_target.dart';
+import '../../../core/widgets/desktop_media_drop_target.dart';
 import '../../../core/widgets/glickr_shimmer.dart';
 import '../../../core/widgets/remote_media.dart' show StaggeredFadeIn;
 import '../../config/presentation/repo_setup_screen.dart';
@@ -64,9 +64,9 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
 
     final status = _statusArea(loaded);
 
-    return DesktopPhotoDropTarget(
+    return DesktopMediaDropTarget(
       enabled: !blocked,
-      onPhotos: (assets) async {
+      onMedia: (assets) async {
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
             fullscreenDialog: true,
@@ -107,9 +107,11 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
                   ? 'Uploads are paused - current files exceed the safety budget of '
                       '${formatBytes(MediaPipelineService.repoBlockBytes, decimals: 0)}. '
                       'Delete some items to reduce the next deployment size.'
+                  : isDesktop
+                  ? 'Add photos and videos'
                   : 'Add photos',
           icon: const Icon(Icons.add_photo_alternate_rounded),
-          label: const Text('Add photos'),
+          label: Text(isDesktop ? 'Add media' : 'Add photos'),
         ),
       ),
     );
@@ -426,7 +428,7 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
                       'Albums you make will show up here.\n'
                       'Use the button below to start your first one.',
                   hint:
-                      'Pick some photos and give them a name - glickr does the '
+                      'Pick photos or videos and give them a name - glickr does the '
                       'rest.',
                 )
                 : const EmptyState(

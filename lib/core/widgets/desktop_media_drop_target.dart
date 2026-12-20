@@ -6,25 +6,25 @@ import '../platform.dart';
 import '../services/desktop_media.dart';
 
 /// Drops enter the same selection and review flow as the folder picker.
-class DesktopPhotoDropTarget extends StatefulWidget {
+class DesktopMediaDropTarget extends StatefulWidget {
   final Widget child;
   final bool enabled;
   final String label;
-  final Future<void> Function(List<AssetEntity>) onPhotos;
+  final Future<void> Function(List<AssetEntity>) onMedia;
 
-  const DesktopPhotoDropTarget({
+  const DesktopMediaDropTarget({
     super.key,
     required this.child,
-    required this.onPhotos,
+    required this.onMedia,
     this.enabled = true,
-    this.label = 'Drop photos to choose an album',
+    this.label = 'Drop photos and videos to choose an album',
   });
 
   @override
-  State<DesktopPhotoDropTarget> createState() => _DesktopPhotoDropTargetState();
+  State<DesktopMediaDropTarget> createState() => _DesktopMediaDropTargetState();
 }
 
-class _DesktopPhotoDropTargetState extends State<DesktopPhotoDropTarget> {
+class _DesktopMediaDropTargetState extends State<DesktopMediaDropTarget> {
   bool _hovering = false;
   bool _opening = false;
   bool get _active =>
@@ -39,26 +39,26 @@ class _DesktopPhotoDropTargetState extends State<DesktopPhotoDropTarget> {
       _opening = true;
     });
     try {
-      final assets = await droppedPhotoAssets(details.files.map((f) => f.path));
+      final assets = await droppedMediaAssets(details.files.map((f) => f.path));
       if (!mounted) return;
       if (assets.length < details.files.length) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               assets.isEmpty
-                  ? 'Drop $photoFormats photo files.'
-                  : 'Added ${assets.length} photos. Other files were skipped.',
+                  ? 'Drop $mediaFormats files.'
+                  : 'Added ${assets.length}. Other files were skipped.',
             ),
           ),
         );
       }
-      if (assets.isNotEmpty) await widget.onPhotos(assets);
+      if (assets.isNotEmpty) await widget.onMedia(assets);
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'Could not read these photos. Try choosing their folder.',
+              'Could not read these files. Try choosing their folder.',
             ),
           ),
         );
@@ -100,6 +100,7 @@ class _DesktopPhotoDropTargetState extends State<DesktopPhotoDropTarget> {
                         const SizedBox(height: 16),
                         Text(
                           widget.label,
+                          textAlign: TextAlign.center,
                           style: Theme.of(context).textTheme.titleLarge,
                         ),
                         const SizedBox(height: 8),

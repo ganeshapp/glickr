@@ -2,17 +2,21 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:glickr/core/models/app_config.dart';
 import 'package:glickr/core/models/upload_job.dart';
+import 'package:glickr/core/platform.dart';
 import 'package:glickr/core/services/commit_service.dart';
+import 'package:glickr/core/services/desktop_media.dart';
 import 'package:glickr/core/services/git_data_service.dart';
 import 'package:glickr/core/services/media_cache_service.dart';
 import 'package:glickr/core/services/media_pipeline_service.dart';
 import 'package:glickr/core/services/upload_queue_service.dart';
 import 'package:glickr/core/services/upload_service.dart';
 import 'package:hive/hive.dart';
+import 'package:photo_manager/photo_manager.dart';
 
 /// GitHub, reduced to the four facts [UploadService.run] needs from it: the
 /// head, the tree, the text of a blob, and whether anything was written.
@@ -104,6 +108,13 @@ class _FakeGit implements GitDataService {
 
 class _StubCache implements MediaCacheService {
   @override
+  Future<void> seed({
+    required String blobSha,
+    required Uint8List bytes,
+    required String fileExtension,
+  }) async {}
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -175,6 +186,39 @@ void main() {
 
   TreeNode blob(String path, String sha) =>
       TreeNode(path: path, sha: sha, type: 'blob', size: 1000);
+
+  test('a reloaded desktop queue stages MOV as MP4 in drop order', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    debugEnvironmentOverride = {'XDG_DATA_HOME': root.path};
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      debugEnvironmentOverride = null;
+    });
+    final media = _RecordingMedia();
+    final uploader = UploadService(
+      git: git,
+      commits: CommitService(git: git),
+      queue: queue,
+      media: media,
+      cache: _StubCache(),
+    );
+    final job = await uploader.enqueue(
+      config: config,
+      assets: [
+        fileAsset('${root.path}/film.MOV'),
+        fileAsset('${root.path}/pic.jpeg'),
+      ],
+      albumFolder: 'trip',
+      preset: QualityPreset.medium,
+    );
+    final restored = queue.loadItems(job.batch.id);
+    expect(restored.map((i) => i.isVideo), [true, false]);
+    final outcome = await uploader.run(queue.loadBatches().single, config: config);
+    expect(outcome, isA<UploadCommitted>());
+    expect(media.videoIds, ['${root.path}/film.MOV']);
+    expect(git.committedEntries.map((e) => e.path),
+      containsAllInOrder(['trip/0001.mp4', 'trip/0002.jpg']));
+  });
 
   test('a batch whose blobs are already in the tree commits nothing', () async {
     // The ref update landed but its response was lost, so all three items are
@@ -357,4 +401,33 @@ void main() {
     expect(stored.state, UploadBatchState.failed);
     expect(stored.attempts, 1);
   });
+}
+
+class _RecordingMedia extends MediaPipelineService {
+  final videoIds = <String>[];
+
+  @override
+  Future<ProcessedMedia> processVideo({
+    required AssetEntity asset,
+    required QualityPreset preset,
+    required String targetPath,
+    void Function(double)? onProgress,
+  }) async {
+    videoIds.add(asset.id);
+    return _stage(targetPath, true);
+  }
+
+  @override
+  Future<ProcessedMedia> processPhoto({
+    required AssetEntity asset,
+    required QualityPreset preset,
+    required String targetPath,
+  }) async => _stage(targetPath, false);
+
+  ProcessedMedia _stage(String path, bool video) => ProcessedMedia(
+    file: File(path)..writeAsBytesSync([1]),
+    bytes: 1,
+    sourceBytes: 1,
+    isVideo: video,
+  );
 }

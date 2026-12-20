@@ -20,6 +20,13 @@ permissions:
 
 jobs:
   desktop:
+    # A draft can already contain the verified builds from workflow_dispatch.
+    # Publishing it should leave those exact downloads in place.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      !contains(join(github.event.release.assets.*.name, ','), '-macos.dmg') ||
+      !contains(join(github.event.release.assets.*.name, ','), '-linux-x64.deb') ||
+      !contains(join(github.event.release.assets.*.name, ','), '-linux-x64.tar.gz')
     strategy:
       fail-fast: false
       matrix:

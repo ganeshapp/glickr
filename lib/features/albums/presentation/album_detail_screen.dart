@@ -13,7 +13,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/album_conventions.dart';
 import '../../../core/utils/external_url.dart';
 import '../../../core/widgets/empty_state.dart';
-import '../../../core/widgets/desktop_photo_drop_target.dart';
+import '../../../core/widgets/desktop_media_drop_target.dart';
 import '../../../core/widgets/deployment_banner.dart';
 import '../../../core/widgets/remote_media.dart';
 import '../../picker/presentation/media_picker_screen.dart';
@@ -446,10 +446,10 @@ class _AlbumDetailScreenState extends ConsumerState<AlbumDetailScreen> {
     final unsaved = _pendingCount;
     final captions = ref.read(pendingCaptionsNotifierProvider.notifier);
 
-    return DesktopPhotoDropTarget(
+    return DesktopMediaDropTarget(
       enabled: !busy && !selectionMode,
-      label: 'Drop photos into ${album.folder}',
-      onPhotos: (assets) async {
+      label: 'Drop photos and videos into ${album.folder}',
+      onMedia: (assets) async {
         await Navigator.of(context).push(MaterialPageRoute<void>(
           fullscreenDialog: true,
           builder: (_) => MediaPickerScreen(targetAlbum: album, droppedAssets: assets)));
@@ -476,7 +476,7 @@ class _AlbumDetailScreenState extends ConsumerState<AlbumDetailScreen> {
             child: FloatingActionButton.extended(
               onPressed: () => _addPhotos(album),
               icon: const Icon(Icons.add_photo_alternate_outlined),
-              label: const Text('Add photos'),
+              label: Text(isDesktop ? 'Add media' : 'Add photos'),
             ),
           ),
         ),

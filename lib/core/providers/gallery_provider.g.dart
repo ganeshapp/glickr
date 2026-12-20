@@ -6,7 +6,7 @@ part of 'gallery_provider.dart';
 // RiverpodGenerator
 // **************************************************************************
 
-String _$galleryNotifierHash() => r'f04b54d717801be7cc78acd06d4fd21d4792bb08';
+String _$galleryNotifierHash() => r'8d58e400c9643c07be0c21f01c98e5dd11e9bfa1';
 
 /// The device gallery, paged.
 ///
