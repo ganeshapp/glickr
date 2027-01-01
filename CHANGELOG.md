@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1 — 2027-01-01
+
+- Show progress when Android reads shared media and recover pending shares when glickr returns to the foreground. Ignore exact repeats within a draft or the Inbox.
+- Retry stalled Android video conversions with a software encoder. Report the specific file if conversion fails.
+- Show preparation, upload and final saving separately. Tap an upload to stop and edit the draft before the final save.
+- Add shared media, desktop files or Inbox items to a queued album. Review and publish the additions separately when the current upload finishes.
+- Stop a timed-out desktop conversion so the next video can be prepared independently.
+
 ## 1.4.0 — 2027-01-01
 
 - Share photos and videos to glickr on Android. Start an album, add to an existing draft or album, or save for later in the Inbox.

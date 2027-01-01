@@ -59,6 +59,7 @@ class GlickrApp extends ConsumerWidget {
       // The tray lives above this Navigator and so cannot reach it through the
       // element tree; see [appNavigatorKey].
       navigatorKey: appNavigatorKey,
+      navigatorObservers: [popupObserver],
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
       themeMode: themeMode,
@@ -110,7 +111,17 @@ class RootOverlay extends StatelessWidget {
         // and height-limits inside it, and lifts clear of the FAB. Do NOT give
         // it more room than it draws in - it is the last child of the Stack,
         // so anything it occupies it also takes taps from.
-        const Positioned(left: 0, right: 0, bottom: 0, child: UploadTray()),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: popupObserver.visible,
+            builder:
+                (_, hidden, child) => Offstage(offstage: hidden, child: child),
+            child: const UploadTray(),
+          ),
+        ),
       ],
     );
   }

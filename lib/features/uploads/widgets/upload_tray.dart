@@ -294,15 +294,12 @@ class _UploadTrayState extends ConsumerState<UploadTray> {
       return _TraySpec(
         kind: _TrayKind.running,
         tint: scheme.primary,
-        // Weighted by bytes, which is what UploadJob.progress reports. Item
-        // count would park the ring at 92% for the entire time a 16 MB video
-        // among eleven photos actually takes.
         progress: progress.progress,
-        title: 'Uploading$where - ${progress.done} of ${progress.total}',
+        title: albumTitle(progress.albumFolder),
         detail:
-            progress.itemProgress != null
-                ? 'Compressing ${(progress.itemProgress! * 100).round()}%'
-                : progress.currentLabel,
+            progress.itemProgress == null
+                ? progress.currentLabel
+                : '${progress.currentLabel} · ${(progress.itemProgress! * 100).round()}%',
       );
     }
 
@@ -323,18 +320,15 @@ class _UploadTrayState extends ConsumerState<UploadTray> {
     }
 
     if (state.hasFailures) {
-      final count = _failedItemCount(state);
+      final failed = state.jobs.firstWhere(
+        (j) => j.batch.state == UploadBatchState.failed,
+      );
       return _TraySpec(
         kind: _TrayKind.failed,
         tint: scheme.error,
         icon: Icons.error_outline_rounded,
-        title:
-            count == 0
-                ? 'Couldn’t publish the album edits'
-                : count == 1
-                ? "1 item didn't upload"
-                : "$count items didn't upload",
-        detail: 'Open for details',
+        title: '${albumTitle(failed.batch.albumFolder)} needs attention',
+        detail: failed.batch.error ?? 'Open for details',
         actionLabel: 'Retry',
         onAction:
             () => ref.read(uploadQueueNotifierProvider.notifier).retryAll(),
@@ -369,15 +363,6 @@ class _UploadTrayState extends ConsumerState<UploadTray> {
   String? _firstFolder(UploadQueueState state) =>
       state.jobs.isEmpty ? null : state.jobs.first.batch.albumFolder;
 
-  int _failedItemCount(UploadQueueState state) {
-    var count = 0;
-    for (final job in state.jobs) {
-      if (job.batch.state != UploadBatchState.failed) continue;
-      count += job.total - job.completed;
-    }
-    return count;
-  }
-
   void _onQueueChanged(UploadQueueState? previous, UploadQueueState next) {
     _syncDismissTimer(next);
 
@@ -409,12 +394,10 @@ class _UploadTrayState extends ConsumerState<UploadTray> {
           '${albumTitle(next.completedFolder!)}';
     }
     if (next.hasFailures && !(previous?.hasFailures ?? false)) {
-      final count = _failedItemCount(next);
-      return count == 0
-          ? 'Couldn’t publish the album edits'
-          : count == 1
-          ? "1 item didn't upload"
-          : "$count items didn't upload";
+      final failed = next.jobs.firstWhere(
+        (j) => j.batch.state == UploadBatchState.failed,
+      );
+      return '${albumTitle(failed.batch.albumFolder)} needs attention';
     }
     final waiting = next.waitingReason;
     if (waiting != null && waiting != previous?.waitingReason) {

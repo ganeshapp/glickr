@@ -3,10 +3,11 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:path/path.dart' as p;
 import 'package:photo_manager/photo_manager.dart';
-import 'package:video_compress/video_compress.dart';
+import 'package:uuid/uuid.dart';
 
 import '../models/app_config.dart';
 import '../platform.dart';
@@ -21,11 +22,6 @@ class PresetSpec {
   final int imageMaxEdge;
   final int jpegQuality;
 
-  /// The video_compress preset. Only the two-argument `Res...Quality` values
-  /// are used: the single-argument ones (`MediumQuality` and friends) bound
-  /// the SHORT edge only, so a 16:9 clip at "medium" comes out 1136x640 -
-  /// more pixels than 720p.
-  final VideoQuality videoQuality;
   final int videoWidth;
   final int videoHeight;
   String get videoLabel => '${videoWidth}x$videoHeight';
@@ -40,7 +36,6 @@ class PresetSpec {
   const PresetSpec({
     required this.imageMaxEdge,
     required this.jpegQuality,
-    required this.videoQuality,
     required this.videoWidth,
     required this.videoHeight,
     required this.videoMibPerMinute,
@@ -66,7 +61,7 @@ class ProcessedMedia {
       sourceBytes == 0 ? 0 : 1 - (bytes / sourceBytes).clamp(0.0, 1.0);
 }
 
-/// A per-item failure that should not take the rest of the batch down.
+/// A preparation failure the queue can show against the affected item.
 class MediaProcessingException implements Exception {
   final String message;
   const MediaProcessingException(this.message);
@@ -105,7 +100,6 @@ class MediaPipelineService {
     QualityPreset.low: PresetSpec(
       imageMaxEdge: 1024,
       jpegQuality: 75,
-      videoQuality: VideoQuality.Res640x480Quality,
       videoWidth: 640,
       videoHeight: 480,
       videoMibPerMinute: 8.3,
@@ -114,7 +108,6 @@ class MediaPipelineService {
     QualityPreset.medium: PresetSpec(
       imageMaxEdge: 1600,
       jpegQuality: 85,
-      videoQuality: VideoQuality.Res960x540Quality,
       videoWidth: 960,
       videoHeight: 540,
       videoMibPerMinute: 16.9,
@@ -123,7 +116,6 @@ class MediaPipelineService {
     QualityPreset.high: PresetSpec(
       imageMaxEdge: 1600,
       jpegQuality: 92,
-      videoQuality: VideoQuality.Res1280x720Quality,
       videoWidth: 1280,
       videoHeight: 720,
       videoMibPerMinute: 29.1,
@@ -136,35 +128,38 @@ class MediaPipelineService {
   /// Containers Android's MediaExtractor cannot demux.
   ///
   /// AVI generally cannot be opened at all, and the codecs usually inside it
-  /// (DivX, Xvid, MJPEG) are not decodable either. video_compress reports this
-  /// as a bare null, indistinguishable from a user cancel, so it is rejected
-  /// up front with a message that says what actually happened.
+  /// (DivX, Xvid, MJPEG) often cannot be decoded. Reject these up front.
   static const Set<String> unsupportedVideoExtensions = {
     '.avi',
     '.wmv',
     '.flv',
   };
 
-  /// Bumped by every [cancelVideo] call; captured by every [processVideo] run.
-  ///
-  /// Load-bearing in two ways. First, it is the only way to report "you
-  /// cancelled" instead of "something went wrong": the plugin calls
-  /// `result.success(null)` for BOTH a cancel and a failure, so Dart cannot
-  /// tell them apart from the return value.
-  ///
-  /// Second, a counter rather than a bool because a video run does not become
-  /// cancellable at a single instant - it spends seconds pulling the source
-  /// out of the gallery before the transcode is ever handed to the plugin. A
-  /// bool set during that window is either cleared by the run that is about to
-  /// start (the cancel is lost and the whole transcode runs anyway) or left
-  /// set afterwards to poison the next, unrelated run. With a counter,
-  /// "cancelled" simply means it moved since this run captured it, which needs
-  /// no reset and cannot leak across runs.
-  int _cancelEpoch = 0;
-  bool _videoInFlight = false;
+  static const _channel = MethodChannel('com.glickr.glickr/video');
+  static const _uuid = Uuid();
+  final Duration _stallLimit;
+  final Duration _exportLimit;
+  final Duration _readLimit;
   final _desktopEncoder = DesktopVideoEncoder();
+  Completer<void>? _cancel;
 
-  bool get isCompressingVideo => _videoInFlight;
+  MediaPipelineService({
+    Duration stallLimit = const Duration(seconds: 90),
+    Duration exportLimit = const Duration(minutes: 10),
+    Duration readLimit = const Duration(minutes: 2),
+  }) : _stallLimit = stallLimit,
+       _exportLimit = exportLimit,
+       _readLimit = readLimit;
+
+  bool get isCompressingVideo => _cancel != null;
+
+  static Future<void> _discard(File output) async {
+    try {
+      await output.delete();
+    } on FileSystemException {
+      // The encoder may have already cleaned up, or never created the file.
+    }
+  }
 
   /// Compress [asset] to JPEG at [preset], writing to [targetPath].
   ///
@@ -175,6 +170,42 @@ class MediaPipelineService {
     required QualityPreset preset,
     required String targetPath,
   }) async {
+    // A plugin timeout cannot stop its background thread. Give the attempt
+    // its own output file so a late write cannot overwrite a retry.
+    final temp = File('$targetPath.${_uuid.v4()}.jpg');
+    final pending = _preparePhoto(asset, preset, temp.path, targetPath);
+    try {
+      final photo = await pending.timeout(_readLimit);
+      final staged = await temp.rename(targetPath);
+      return ProcessedMedia(
+        file: staged,
+        bytes: photo.bytes,
+        sourceBytes: photo.sourceBytes,
+        isVideo: false,
+      );
+    } on TimeoutException {
+      unawaited(
+        pending.then<void>(
+          (_) => _discard(temp),
+          onError: (Object _) => _discard(temp),
+        ),
+      );
+      throw const MediaProcessingException(
+        'Preparing this photo took too long. Retry or leave it out of the draft.',
+      );
+    } on FileSystemException {
+      throw const MediaProcessingException("Couldn't read or save this photo");
+    } finally {
+      await _discard(temp);
+    }
+  }
+
+  Future<ProcessedMedia> _preparePhoto(
+    AssetEntity asset,
+    QualityPreset preset,
+    String targetPath,
+    String destination,
+  ) async {
     final spec = specFor(preset);
 
     // The ORIGINAL file, not a picker-normalised copy: some pickers strip
@@ -187,6 +218,11 @@ class MediaPipelineService {
         isDesktop
             ? "Couldn't read this photo - it may have been moved or deleted"
             : "Couldn't read this photo from your gallery",
+      );
+    }
+    if (p.equals(source.absolute.path, File(destination).absolute.path)) {
+      throw const MediaProcessingException(
+        'The original photo must be kept separate.',
       );
     }
     final sourceBytes = await source.length();
@@ -265,66 +301,78 @@ class MediaPipelineService {
 
   /// Transcode [asset] to H.264/AAC MP4 at [preset].
   ///
-  /// Strictly one at a time: the plugin throws if a second compression starts
-  /// while one is running, and hardware encoder sessions are a scarce global
-  /// resource regardless.
+  /// Run one clip at a time. Each attempt uses an isolated file and token,
+  /// including after timeouts. The source is never opened for writing.
   Future<ProcessedMedia> processVideo({
     required AssetEntity asset,
     required QualityPreset preset,
     required String targetPath,
     void Function(double progress)? onProgress,
   }) async {
-    // Captured before the first await, so everything from here on belongs to
-    // this run and any cancel raised after this line applies to it.
-    final epoch = _cancelEpoch;
-    bool isCancelled() => _cancelEpoch != epoch;
-
-    final spec = specFor(preset);
-    final source = await assetSourceFile(asset);
-    if (source == null || !await source.exists()) {
-      throw MediaProcessingException(
-        isDesktop
-            ? "Couldn't read this video - it may have been moved or deleted"
-            : "Couldn't read this video from your gallery",
-      );
+    if (_cancel != null) {
+      throw const MediaProcessingException('Another video is being prepared.');
+    }
+    final stop = _cancel = Completer<void>();
+    bool isCancelled() => stop.isCompleted;
+    void checkCancelled() {
+      if (isCancelled()) throw const MediaProcessingException('Cancelled');
     }
 
-    final ext = p.extension(source.path).toLowerCase();
-    if (unsupportedVideoExtensions.contains(ext)) {
-      throw MediaProcessingException(
-        '${ext.substring(1).toUpperCase()} videos cannot be converted by '
-        'glickr - convert it to MP4 first',
-      );
-    }
-
-    final sourceBytes = await source.length();
-
-    // Reading the source above is the slowest part of this method for a large
-    // clip - on scoped storage it copies the whole file out of MediaStore - so
-    // it is also the likeliest moment for the user to give up and cancel.
-    // Checking here is what stops a cancelled batch from transcoding anyway.
-    if (isCancelled()) {
-      throw const MediaProcessingException('Cancelled');
-    }
-    _videoInFlight = true;
-
-    final moved = File(targetPath);
-    var complete = false;
+    final output = File('$targetPath.${_uuid.v4()}.mp4');
     try {
+      final source = await Future.any<File?>([
+        assetSourceFile(asset).timeout(_readLimit),
+        stop.future.then((_) => null),
+      ]);
+      checkCancelled();
+      if (source == null || !await source.exists()) {
+        throw MediaProcessingException(
+          isDesktop
+              ? "Couldn't read this video - it may have been moved or deleted"
+              : "Couldn't read this video from your gallery",
+        );
+      }
+      if (p.equals(source.absolute.path, File(targetPath).absolute.path)) {
+        throw const MediaProcessingException(
+          'The original video must be kept separate.',
+        );
+      }
+      final ext = p.extension(source.path).toLowerCase();
+      if (unsupportedVideoExtensions.contains(ext)) {
+        throw MediaProcessingException(
+          '${ext.substring(1).toUpperCase()} videos cannot be converted by '
+          'glickr - convert it to MP4 first',
+        );
+      }
+      final sourceBytes = await source.length();
+      checkCancelled();
+      final spec = specFor(preset);
+      // Reserve roughly 96 kb/s of the estimated output rate for audio.
+      final kbps =
+          (spec.videoMibPerMinute * 1024 * 1024 * 8 / 60000).round() - 96;
       if (isDesktop) {
         try {
-          await _desktopEncoder.encode(
-            source: source.absolute.path,
-            output: moved.absolute.path,
-            width: spec.videoWidth,
-            height: spec.videoHeight,
-            // The estimated rate includes the 96 kb/s audio stream.
-            bitrateKbps:
-                (spec.videoMibPerMinute * 1024 * 1024 * 8 / 60000).round() - 96,
-            duration: asset.videoDuration,
-            isCancelled: isCancelled,
-            onProgress: onProgress,
-          );
+          await _desktopEncoder
+              .encode(
+                source: source.absolute.path,
+                output: output.absolute.path,
+                width: spec.videoWidth,
+                height: spec.videoHeight,
+                bitrateKbps: kbps,
+                duration: asset.videoDuration,
+                isCancelled: isCancelled,
+                onProgress: onProgress,
+              )
+              .timeout(
+                _exportLimit,
+                onTimeout: () {
+                  if (!stop.isCompleted) stop.complete();
+                  _desktopEncoder.cancel();
+                  throw const MediaProcessingException(
+                    'Video conversion took too long. Try a shorter clip or lower quality.',
+                  );
+                },
+              );
         } on ProcessException {
           throw MediaProcessingException(
             isLinux
@@ -338,101 +386,167 @@ class MediaPipelineService {
         await _compressMobile(
           source,
           spec,
-          targetPath,
-          isCancelled,
+          kbps * 1000,
+          output,
+          stop,
           onProgress,
         );
       }
-      if (isCancelled()) throw const MediaProcessingException('Cancelled');
+      checkCancelled();
 
-      // Apply the same final metadata check to every encoder's output.
-      // A clip we cannot check must never reach the public repo.
+      // Only a verified and scrubbed file can become the staged upload.
       try {
-        await stripMp4Metadata(moved);
+        await stripMp4Metadata(output);
       } catch (_) {
         throw const MediaProcessingException(
           "Couldn't remove this video's location data, so it wasn't uploaded",
         );
       }
-      final bytes = await moved.length();
-      if (isCancelled()) throw const MediaProcessingException('Cancelled');
-      complete = true;
+      final bytes = await output.length();
+      checkCancelled();
+      final staged = await output.rename(targetPath);
+      if (!isDesktop) onProgress?.call(1);
       return ProcessedMedia(
-        file: moved,
+        file: staged,
         bytes: bytes,
         sourceBytes: sourceBytes,
         isVideo: true,
       );
+    } on TimeoutException {
+      throw const MediaProcessingException(
+        'Opening this video took too long. Retry or share the clip again.',
+      );
     } on FileSystemException {
       throw const MediaProcessingException("Couldn't save the converted video");
     } finally {
-      _videoInFlight = false;
-      if (!complete) await moved.delete().catchError((_) => moved);
+      await _discard(output);
+      _cancel = null;
     }
   }
 
   Future<void> _compressMobile(
     File source,
     PresetSpec spec,
-    String targetPath,
-    bool Function() isCancelled,
+    int bitrate,
+    File output,
+    Completer<void> stop,
     void Function(double)? onProgress,
   ) async {
-    Subscription? subscription;
-    if (onProgress != null) {
-      subscription = VideoCompress.compressProgress$.subscribe((progress) {
-        // The transcoder emits very frequently; the caller throttles.
-        onProgress(progress / 100.0);
+    final elapsed = Stopwatch()..start();
+    for (final software in [false, true]) {
+      if (stop.isCompleted) throw const MediaProcessingException('Cancelled');
+      final remaining = _exportLimit - elapsed.elapsed;
+      if (remaining <= Duration.zero) break;
+      final id = _uuid.v4();
+      final attempt = File('${output.path}.$id.mp4');
+      final done = Completer<void>();
+      Timer? watchdog;
+      Timer? deadline;
+      var percent = 0;
+      var converted = false;
+      void expired() {
+        if (!done.isCompleted) {
+          done.completeError(TimeoutException('Encoder stalled'));
+        }
+      }
+
+      void arm() {
+        watchdog?.cancel();
+        watchdog = Timer(_stallLimit, expired);
+      }
+
+      void failed(Object error) {
+        if (!done.isCompleted) done.completeError(error);
+      }
+
+      _channel.setMethodCallHandler((call) async {
+        if (done.isCompleted || stop.isCompleted || call.method != 'progress') {
+          return;
+        }
+        final args = call.arguments;
+        if (args is! Map || args['id'] != id) return;
+        final value = args['percent'];
+        if (value is! int || value <= percent || value > 100) return;
+        percent = value;
+        // Repeated values and old exports cannot keep a broken codec alive.
+        arm();
+        onProgress?.call(math.min(percent, 99) / 100);
       });
-    }
-
-    MediaInfo? info;
-    try {
-      info = await VideoCompress.compressVideo(
-        source.absolute.path,
-        quality: spec.videoQuality,
-        deleteOrigin: false,
-        includeAudio: true,
-      );
-
-      if (isCancelled()) {
-        throw const MediaProcessingException('Cancelled');
-      }
-      final compressed = info?.file;
-      if (compressed == null) {
-        // A bare null. Both onTranscodeFailed and onTranscodeCanceled report
-        // success(null), so with the epoch unmoved this is a real failure.
-        // Whatever partial output it left has a name only the plugin knows,
-        // so clear the Android plugin's app-private cache.
-        await VideoCompress.deleteAllCache().catchError((_) => false);
-        throw const MediaProcessingException(
-          "This video's format couldn't be converted",
+      try {
+        arm();
+        deadline = Timer(remaining, expired);
+        unawaited(
+          stop.future.then((_) {
+            failed(const MediaProcessingException('Cancelled'));
+          }),
         );
+        unawaited(
+          _channel
+              .invokeMethod<void>('encode', {
+                'id': id,
+                'source': source.absolute.path,
+                'output': attempt.absolute.path,
+                'width': spec.videoWidth,
+                'height': spec.videoHeight,
+                'bitrate': bitrate,
+                'software': software,
+              })
+              .then<void>((_) {
+                if (done.isCompleted) {
+                  unawaited(_discard(attempt));
+                } else {
+                  done.complete();
+                }
+              }, onError: failed),
+        );
+        await done.future;
+        if (stop.isCompleted) throw const MediaProcessingException('Cancelled');
+        await attempt.rename(output.path);
+        converted = true;
+        return;
+      } on TimeoutException {
+        if (software || elapsed.elapsed >= _exportLimit) break;
+      } on PlatformException catch (error) {
+        if (error.code == 'cancelled' || stop.isCompleted) {
+          throw const MediaProcessingException('Cancelled');
+        }
+        if (software) {
+          throw const MediaProcessingException(
+            "This video couldn't be converted. Try lower quality or leave it out of the draft.",
+          );
+        }
+      } on MissingPluginException {
+        throw const MediaProcessingException(
+          'The video encoder is unavailable.',
+        );
+      } finally {
+        watchdog?.cancel();
+        deadline?.cancel();
+        _channel.setMethodCallHandler(null);
+        if (!converted) {
+          // Do not wait for a stuck native codec to acknowledge cancellation.
+          unawaited(
+            _channel
+                .invokeMethod<void>('cancel', {'id': id})
+                .timeout(const Duration(seconds: 2))
+                .catchError((Object _) {}),
+          );
+          await _discard(attempt);
+        }
       }
-
-      await compressed.copy(targetPath);
-    } finally {
-      subscription?.unsubscribe();
-      final output = info?.file;
-      if (output != null) await output.delete().catchError((_) => output);
+      if (!stop.isCompleted) onProgress?.call(0);
     }
+    throw const MediaProcessingException(
+      'Video conversion stopped progressing. Retry or leave this clip out of the draft.',
+    );
   }
 
-  /// Cancel the video conversion in progress, if any.
-  ///
-  /// The epoch is bumped UNCONDITIONALLY, even when nothing is in flight yet.
-  /// A cancel that arrives while [processVideo] is still reading the source
-  /// file has nothing to tell the plugin, but it still has to be remembered -
-  /// otherwise the transcode that is about to start runs to completion on a
-  /// batch the user already cancelled.
+  /// Also interrupts a pending gallery read before a codec has been started.
   Future<void> cancelVideo() async {
-    _cancelEpoch++;
-    if (!_videoInFlight) return;
-    if (isDesktop) {
-      _desktopEncoder.cancel();
-    } else {
-      await VideoCompress.cancelCompression();
-    }
+    final stop = _cancel;
+    if (stop == null || stop.isCompleted) return;
+    stop.complete();
+    if (isDesktop) _desktopEncoder.cancel();
   }
 
   /// Projected output size for a video of [duration] at [preset].

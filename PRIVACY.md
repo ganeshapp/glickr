@@ -1,6 +1,6 @@
 # glickr Privacy Policy
 
-_Last updated 2027-01-01 for v1.4.0_
+_Last updated 2027-01-01 for v1.4.1_
 
 glickr is an open-source Android, macOS and Linux app for preparing photo
 and video albums and publishing them to a public GitHub repository you
@@ -23,7 +23,8 @@ Removing metadata cannot hide anything visible or audible in the recording.
   app storage so it remains available after the sending app’s temporary
   permission expires. These copies can contain the original location and
   camera metadata and take up space on your phone. They can wait locally
-  through sign-in or an interrupted import. Dismissing the destination picker
+  through sign-in or an interrupted import. A local fingerprint of each shared
+  file helps detect exact copies. Dismissing the destination picker
   puts the selection in the Inbox.
 - **Choosing media in glickr** records gallery IDs on Android or file paths
   on desktop. Keep those originals accessible until upload. Removing an
@@ -36,8 +37,9 @@ Removing metadata cannot hide anything visible or audible in the recording.
   can resume automatically after an interruption. A failed upload retains
   the draft. Cancelling a queued draft keeps it for editing. Cancellation
   cannot undo a commit already made.
-- After publication or discard, glickr removes the draft and cleans up its
-  Android share copies when no other draft needs them. To free space before
+- Items added during an upload stay in a local draft for the next edit.
+  After publication or discard, glickr cleans up Android share copies when
+  no other draft needs them. To free space before
   publishing, remove unwanted items, use **Discard draft** or **Empty Inbox**.
   **Leave out** keeps a local item available for reconsideration.
 

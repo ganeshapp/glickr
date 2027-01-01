@@ -39,8 +39,13 @@ or a folder in your own site repository.
 5. **Publish.** Choose a quality preset for new media, then **Publish album** or
    **Publish changes**. glickr prepares JPEG photos and MP4 videos locally.
    Media and edits land together in one commit. If a file cannot be prepared,
-   fix it and retry. You can also remove the upload from the queue to edit the
-   saved draft.
+   tap the upload to see which one needs attention. **Stop and edit draft**
+   returns to the selection before the final save.
+
+On Android, repeating a share into the same draft or Inbox skips exact copies.
+If an album is already uploading, you can still choose it as the destination.
+The current upload finishes with the original selection. New additions stay
+under **Continue editing** for review and a separate **Publish changes**.
 
 Drafts autosave on this device. Reopen them under **Continue editing**. Keep
 desktop files and gallery originals accessible until publication. Android shares

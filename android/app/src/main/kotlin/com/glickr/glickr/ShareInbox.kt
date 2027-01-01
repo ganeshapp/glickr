@@ -7,6 +7,8 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import java.io.File
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -22,12 +24,17 @@ internal object ShareInbox {
     private fun root(context: Context) = File(context.noBackupFilesDir, "incoming-share")
 
     @Suppress("DEPRECATION") // The typed parcelable getters require API 33.
-    private fun streams(intent: Intent): List<Uri> {
+    fun streams(intent: Intent): List<Uri> {
         val streams = linkedSetOf<Uri>()
-        if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
-            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { streams.addAll(it) }
-        } else {
-            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { streams.add(it) }
+        // Some senders supply a single URI with SEND_MULTIPLE, or put the
+        // grant only in ClipData. Do not lose that fallback to a bad extra.
+        try {
+            when (val extra = intent.extras?.get(Intent.EXTRA_STREAM)) {
+                is Uri -> streams.add(extra)
+                is List<*> -> streams.addAll(extra.filterIsInstance<Uri>())
+            }
+        } catch (_: RuntimeException) {
+            // Continue with ClipData and the data URI.
         }
         // Usually ClipData is a second copy of EXTRA_STREAM carrying URI
         // grants. Some providers supply only ClipData or a single data URI.
@@ -38,36 +45,38 @@ internal object ShareInbox {
         return streams.toList()
     }
 
-    fun receive(context: Context, intent: Intent) {
-        val uris = try {
-            streams(intent)
-        } catch (_: RuntimeException) {
-            emptyList()
-        }
-        val id = "${System.currentTimeMillis()}-${UUID.randomUUID()}-${uris.size.coerceAtLeast(1)}"
+    fun receive(context: Context, uris: List<Uri>, arrival: Long, completed: () -> Unit) {
+        // Use the arrival time, even if an earlier cloud download occupied
+        // the worker. Dart uses it to recognize retries while picking.
+        val id = "$arrival-${UUID.randomUUID()}-${uris.size.coerceAtLeast(1)}"
         val dir = File(root(context), id)
-        if (!dir.mkdirs()) {
+        if (!runCatching { dir.mkdirs() }.getOrDefault(false)) {
             unsaved.add(id)
             return
         }
         for ((index, uri) in uris.withIndex()) {
             // Never resolve a provider's URI into a path or use a supplied
             // filename. Google Photos can return an anonymous network pipe.
-            if (uri.scheme != ContentResolver.SCHEME_CONTENT) continue
             val temp = File(dir, ".part")
             try {
+                if (uri.scheme != ContentResolver.SCHEME_CONTENT) continue
                 val input = context.contentResolver.openInputStream(uri) ?: continue
+                val digest = MessageDigest.getInstance("SHA-256")
                 input.use { source ->
-                    temp.outputStream().use { output -> source.copyTo(output, 64 * 1024) }
+                    DigestOutputStream(temp.outputStream(), digest).use { output ->
+                        source.copyTo(output, 64 * 1024)
+                    }
                 }
                 val ext = mediaExtension(temp) ?: continue
                 val name = index.toString().padStart(8, '0')
-                check(temp.renameTo(File(dir, "$name.$ext")))
+                val hash = digest.digest().joinToString("") { "%02x".format(it) }
+                check(temp.renameTo(File(dir, "$name-$hash.$ext")))
             } catch (_: Exception) {
                 // Missing grant, broken stream or insufficient room. Keep
                 // importing the rest. pending() counts every missing file.
             } finally {
                 temp.delete()
+                completed()
             }
         }
     }

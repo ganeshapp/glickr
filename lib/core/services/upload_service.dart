@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 import 'package:photo_manager/photo_manager.dart';
 import 'package:uuid/uuid.dart';
@@ -26,13 +27,19 @@ class UploadProgress {
   final String batchId;
   final String albumFolder;
 
-  /// 0..1 across the whole batch, weighted by bytes.
+  /// 0..1 across the whole batch, including preparation and the final save.
   final double progress;
+
+  /// Completed work in the current phase.
   final int done;
   final int total;
   final String? currentLabel;
+  final String? itemId;
+  final int prepared;
+  final int uploaded;
+  final bool committing;
 
-  /// Sub-progress of the item being compressed, when it is a video.
+  /// Sub-progress from the encoder or the HTTP client.
   final double? itemProgress;
 
   const UploadProgress({
@@ -43,6 +50,10 @@ class UploadProgress {
     required this.total,
     this.currentLabel,
     this.itemProgress,
+    this.itemId,
+    this.prepared = 0,
+    this.uploaded = 0,
+    this.committing = false,
   });
 }
 
@@ -89,7 +100,11 @@ class UploadService {
   final UploadQueueService _queue;
   final MediaPipelineService _media;
   final MediaCacheService _cache;
-  final Future<void> Function(String) _finishDraft;
+  final _transfers = <String, CancelToken>{};
+
+  /// No ref update is cancellable. This only interrupts sending media bytes.
+  void cancelTransfer(String batchId) => _transfers.remove(batchId)?.cancel();
+  final Future<void> Function(String)? _finishDraft;
 
   UploadService({
     required GitDataService git,
@@ -97,7 +112,7 @@ class UploadService {
     required UploadQueueService queue,
     required MediaPipelineService media,
     required MediaCacheService cache,
-    Future<void> Function(String) onDraftPublished = finishDraft,
+    Future<void> Function(String)? onDraftPublished,
   }) : _git = git,
        _commits = commits,
        _queue = queue,
@@ -182,6 +197,9 @@ class UploadService {
     void Function(UploadProgress)? onProgress,
     bool Function()? isCancelled,
   }) async {
+    bool cancelled() => isCancelled?.call() ?? false;
+    const stopped = UploadDeferred('Cancelled');
+    if (cancelled()) return stopped;
     final items = _queue.loadItems(batch.id);
     if (batch.landedSha != null) {
       return _finishPublishedDraft(batch);
@@ -203,17 +221,54 @@ class UploadService {
       batch.copyWith(state: UploadBatchState.running, clearError: true),
     );
 
-    void report({String? label, double? itemProgress}) {
+    int? current;
+    var uploading = false;
+    var committing = false;
+    String label(int index) {
+      final kind = items[index].isVideo ? 'video' : 'photo';
+      return '${uploading ? 'Uploading' : 'Preparing'} $kind ${index + 1} of ${items.length}';
+    }
+
+    void report([double? fraction]) {
+      if (cancelled() || onProgress == null) return;
+      final index = current;
+      final prepared =
+          items.where((i) => i.state != UploadItemState.pending).length;
+      final uploaded =
+          items
+              .where(
+                (i) =>
+                    i.state == UploadItemState.blobCreated ||
+                    i.state == UploadItemState.done,
+              )
+              .length;
+      final part = fraction?.clamp(0.0, 1.0);
+      // Preparation is measured by item count. Only once all sizes are known
+      // can the transfer be weighted by bytes without moving backwards.
       final job = UploadJob(batch: batch, items: items);
-      onProgress?.call(
+      final ready =
+          items.isEmpty
+              ? 1.0
+              : (prepared + (uploading ? 0.0 : part ?? 0.0)) / items.length;
+      final inFlight =
+          uploading && index != null && job.totalBytes > 0
+              ? (part ?? 0.0) * items[index].stagedBytes / job.totalBytes
+              : 0.0;
+      final progress =
+          committing ? 0.98 : 0.35 * ready + 0.63 * (job.progress + inFlight);
+      onProgress(
         UploadProgress(
           batchId: batch.id,
           albumFolder: batch.albumFolder,
-          progress: job.progress,
-          done: job.completed,
+          progress: progress.clamp(0.0, 0.98),
+          done: uploading ? uploaded : prepared,
           total: job.total,
-          currentLabel: label,
-          itemProgress: itemProgress,
+          prepared: prepared,
+          uploaded: uploaded,
+          committing: committing,
+          itemId: index == null ? null : items[index].id,
+          currentLabel: index == null ? 'Saving to GitHub' : label(index),
+          itemProgress: part,
         ),
       );
     }
@@ -223,38 +278,62 @@ class UploadService {
       Directory? staging;
 
       for (var index = 0; index < items.length; index++) {
-        if (isCancelled?.call() ?? false) {
-          return const UploadDeferred('Cancelled');
-        }
+        if (cancelled()) return stopped;
         final item = items[index];
-        if (item.state != UploadItemState.pending) continue;
+        if (item.state != UploadItemState.pending &&
+            item.state != UploadItemState.staged &&
+            !(batch.editsAlbum && item.state == UploadItemState.failed)) {
+          continue;
+        }
 
-        // A staged file from a previous run is still good; do not redo the
-        // slowest step in the app for nothing.
-        final existingPath = item.stagedPath;
-        if (existingPath != null && await File(existingPath).exists()) {
-          final bytes = await File(existingPath).length();
-          if (bytes > 0) {
-            items[index] = item.copyWith(
-              state: UploadItemState.staged,
-              stagedBytes: bytes,
-            );
-            await _queue.putItem(items[index]);
+        current = index;
+        // A resumed batch can contain a mix of ready files, pending
+        // selections and uploaded blobs. Only redo missing or partial files.
+        final path = item.stagedPath;
+        if (path != null) {
+          final stat = await File(path).stat();
+          if (cancelled()) return stopped;
+          if (stat.type == FileSystemEntityType.file &&
+              stat.size > 0 &&
+              (item.stagedBytes <= 0 || stat.size == item.stagedBytes)) {
+            if (item.state != UploadItemState.staged ||
+                item.stagedBytes != stat.size ||
+                item.error != null) {
+              items[index] = item.copyWith(
+                state: UploadItemState.staged,
+                stagedBytes: stat.size,
+                clearError: true,
+              );
+              await _queue.putItem(items[index]);
+            }
             continue;
           }
         }
-
-        report(label: item.displayLabel);
+        if (item.state != UploadItemState.pending || item.error != null) {
+          items[index] = item.copyWith(
+            state: UploadItemState.pending,
+            clearError: true,
+          );
+          await _queue.putItem(items[index]);
+          if (cancelled()) return stopped;
+        }
+        report();
         try {
+          staging ??= await UploadQueueService.stagingDir(batch.id);
+          if (cancelled()) return stopped;
           final processed = await _stage(
             item: item,
             batch: batch,
-            staging: staging ??= await UploadQueueService.stagingDir(batch.id),
+            staging: staging,
+            cancelled: cancelled,
             onVideoProgress:
                 item.isVideo
-                    ? (v) => report(label: item.displayLabel, itemProgress: v)
+                    ? (v) {
+                      if (!uploading && current == index) report(v);
+                    }
                     : null,
           );
+          if (cancelled()) return stopped;
           items[index] = item.copyWith(
             state: UploadItemState.staged,
             stagedPath: processed.file.path,
@@ -262,73 +341,70 @@ class UploadService {
             clearError: true,
           );
         } on MediaProcessingException catch (e) {
-          // A saved draft is all-or-nothing. Keep failed items pending so
-          // a manual retry can prepare them again after the user fixes access.
-          if (isCancelled?.call() ?? false) {
-            return const UploadDeferred('Cancelled');
-          }
-          if (batch.editsAlbum) {
-            await _queue.putItem(item.copyWith(error: e.message));
-            return _failBatch(batch, e.message);
-          }
-          // Older queued uploads retain their best-effort behavior.
+          if (cancelled()) return stopped;
+          // A draft must retain every selected file for a manual retry.
+          if (batch.editsAlbum) rethrow;
           items[index] = item.copyWith(
             state: UploadItemState.failed,
-            error: e.message,
+            error: '${label(index)}. ${e.message}',
           );
         }
         await _queue.putItem(items[index]);
       }
 
       // ---- Stage 2: one blob per file, resumable -------------------------
+      uploading = true;
       for (var index = 0; index < items.length; index++) {
-        if (isCancelled?.call() ?? false) {
-          return const UploadDeferred('Cancelled');
-        }
+        if (cancelled()) return stopped;
         final item = items[index];
         if (item.state != UploadItemState.staged) continue;
-
-        final path = item.stagedPath;
-        if (path == null || !await File(path).exists()) {
-          if (batch.editsAlbum) {
-            await _queue.putItem(item.copyWith(state: UploadItemState.pending));
-            return _failBatch(
-              batch,
-              'A prepared file is missing. Retry to prepare it again.',
-            );
-          }
-          items[index] = item.copyWith(
-            state: UploadItemState.failed,
-            error: 'The prepared file is missing - pick it again',
+        current = index;
+        report();
+        final bytes = await File(item.stagedPath!).readAsBytes();
+        if (cancelled()) return stopped;
+        if (bytes.isEmpty || bytes.length != item.stagedBytes) {
+          throw const MediaProcessingException(
+            'The prepared file changed. Retry to prepare it again.',
           );
-          await _queue.putItem(items[index]);
-          continue;
         }
-
-        report(label: item.displayLabel);
-        final bytes = await File(path).readAsBytes();
-        final sha = await _git.createBlob(
-          config.repoOwner,
-          config.repoName,
-          bytes,
-        );
-
-        // Persisted per item, immediately. If the app dies now, the next run
-        // starts from here rather than re-uploading everything.
+        final transfer = _transfers[batch.id] = CancelToken();
+        final String sha;
+        try {
+          sha = await _git.createBlob(
+            config.repoOwner,
+            config.repoName,
+            bytes,
+            cancelToken: transfer,
+            onProgress: (sent, total) {
+              if (total > 0 && current == index && !transfer.isCancelled) {
+                report(sent / total);
+              }
+            },
+          );
+        } finally {
+          _transfers.remove(batch.id);
+        }
+        if (cancelled()) return stopped;
+        // Persist immediately. The next run can continue with the next file.
         items[index] = item.copyWith(
           state: UploadItemState.blobCreated,
           blobSha: sha,
+          clearError: true,
         );
         await _queue.putItem(items[index]);
-
-        // Seed the byte cache from the file we already have, so the photo is
-        // viewable the instant the commit lands - no download, and no waiting
-        // out any cold-cache window on a freshly pushed path.
-        await _cache.seed(
-          blobSha: sha,
-          bytes: bytes,
-          fileExtension: p.extension(item.targetName),
-        );
+        if (cancelled()) return stopped;
+        // The cache is optional. A slow disk must not stall publication.
+        try {
+          await _cache
+              .seed(
+                blobSha: sha,
+                bytes: bytes,
+                fileExtension: p.extension(item.targetName),
+              )
+              .timeout(const Duration(seconds: 10));
+        } catch (_) {
+          // The viewer can fetch this blob on demand.
+        }
       }
 
       final uploadable =
@@ -350,7 +426,10 @@ class UploadService {
       }
 
       // ---- Stage 3: one commit ------------------------------------------
-      report(label: 'Saving to GitHub');
+      current = null;
+      committing = true;
+      report();
+      if (cancelled()) return stopped;
       var added = 0;
       final outcome = await _commits.commit(
         config: config,
@@ -361,12 +440,15 @@ class UploadService {
         // Rebuild against the live tree on every attempt. Blob addresses
         // survive a rebase even when media names or positions have changed.
         buildEntries: (tree) async {
+          if (cancelled()) throw const MediaProcessingException('Cancelled');
           final entries = await _buildEntries(config, batch, uploadable, tree);
+          if (cancelled()) throw const MediaProcessingException('Cancelled');
           added = entries.where((e) => isRenderableName(e.path)).length;
           return entries;
         },
       );
 
+      if (cancelled()) return stopped;
       final commitSha = switch (outcome) {
         CommitApplied(commitSha: final sha) => sha,
         CommitNoop(:final commitSha) => commitSha,
@@ -394,21 +476,31 @@ class UploadService {
       if (isCancelled?.call() ?? false) {
         return const UploadDeferred('Cancelled');
       }
-      final deferred = _deferralFor(e);
+      // A local encoder or file-read timeout is actionable immediately.
+      // Connectivity changes cannot fix a broken clip or inaccessible media.
+      final deferred = uploading ? _deferralFor(e) : null;
       if (deferred != null) {
         await _queue.putBatch(batch.copyWith(state: UploadBatchState.waiting));
         return deferred;
       }
+      final index = current;
+      final detail = e is MediaProcessingException ? e.message : e.toString();
+      final message = index == null ? detail : '${label(index)}. $detail';
+      if (index != null) {
+        await _queue.putItem(items[index].copyWith(error: message));
+        if (cancelled()) return stopped;
+      }
+      if (batch.editsAlbum) return _failBatch(batch, message);
       final attempts = batch.attempts + 1;
       final failed = attempts >= UploadBatch.maxAttempts;
       await _queue.putBatch(
         batch.copyWith(
           state: failed ? UploadBatchState.failed : UploadBatchState.queued,
           attempts: attempts,
-          error: e.toString(),
+          error: message,
         ),
       );
-      return UploadFailed(e.toString());
+      return UploadFailed(message);
     }
   }
 
@@ -425,7 +517,16 @@ class UploadService {
 
   Future<UploadOutcome> _finishPublishedDraft(UploadBatch batch) async {
     try {
-      await _finishDraft(batch.draftId!);
+      final finish = _finishDraft;
+      if (finish != null) {
+        await finish(batch.draftId!);
+      } else {
+        await finishDraft(
+          batch.draftId!,
+          batchId: batch.id,
+          folder: batch.albumFolder,
+        );
+      }
       await _queue.removeBatch(batch.id);
       return UploadCommitted(
         commitSha: batch.landedSha!,
@@ -445,13 +546,22 @@ class UploadService {
     required UploadItem item,
     required UploadBatch batch,
     required Directory staging,
+    required bool Function() cancelled,
     void Function(double)? onVideoProgress,
   }) async {
     final assetId = item.sourceAssetId;
     if (assetId == null) {
       throw const MediaProcessingException('This item is no longer available');
     }
-    final asset = await resolveMediaAsset(assetId);
+    final asset = await resolveMediaAsset(assetId).timeout(
+      const Duration(minutes: 2),
+      onTimeout:
+          () =>
+              throw const MediaProcessingException(
+                'Reading the original took too long. Retry or leave it out.',
+              ),
+    );
+    if (cancelled()) throw const MediaProcessingException('Cancelled');
     if (asset == null) {
       // The user deleted it from their gallery after queueing.
       throw const MediaProcessingException(

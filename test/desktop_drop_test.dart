@@ -8,14 +8,42 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:glickr/core/services/desktop_media.dart';
 import 'package:glickr/core/providers/config_provider.dart';
+import 'package:glickr/core/providers/upload_provider.dart';
+import 'package:glickr/core/models/album.dart';
 import 'package:glickr/core/models/app_config.dart';
+import 'package:glickr/core/models/upload_job.dart';
+import 'package:glickr/core/services/draft_store.dart';
+import 'package:hive/hive.dart';
 import 'package:glickr/core/widgets/desktop_media_drop_target.dart';
 import 'package:glickr/features/picker/presentation/media_picker_screen.dart';
 import 'package:image/image.dart' as img;
 
 class _Config extends ConfigNotifier {
+  _Config([this.config]);
+  final AppConfig? config;
   @override
-  AppConfig? build() => null;
+  AppConfig? build() => config;
+}
+
+class _Uploading extends UploadQueueNotifier {
+  _Uploading(this.draft);
+  final AlbumDraft draft;
+  @override
+  UploadQueueState build() => UploadQueueState(
+    jobs: [
+      UploadJob(
+        batch: UploadBatch(
+          id: 'batch',
+          draftId: draft.id,
+          albumFolder: draft.folder!,
+          createdAt: DateTime.utc(2027),
+          state: UploadBatchState.running,
+        ),
+        items: const [],
+      ),
+    ],
+    activeBatchId: 'batch',
+  );
 }
 
 void main() {
@@ -122,6 +150,53 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
     variant: TargetPlatformVariant({TargetPlatform.macOS}),
+  );
+  testWidgets(
+    'adding to an uploading album returns to the previous screen',
+    (tester) async {
+      await Hive.openBox<Map>(draftBoxName, bytes: Uint8List(0));
+      addTearDown(Hive.close);
+      final config = AppConfig(repoOwner: 'test', repoName: 'site');
+      final album = Album(folder: 'hockey');
+      final draft = destination(config, album: album);
+      await draft.save();
+      final file = File('${dir.path}/more.png')
+        ..writeAsBytesSync(img.encodePng(img.Image(width: 8, height: 8)));
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            configNotifierProvider.overrideWith(() => _Config(config)),
+            uploadQueueNotifierProvider.overrideWith(() => _Uploading(draft)),
+          ],
+          child: MaterialApp(
+            navigatorKey: nav,
+            home: const Scaffold(body: Text('Album list')),
+          ),
+        ),
+      );
+      unawaited(
+        nav.currentState!.push(
+          MaterialPageRoute<void>(
+            builder:
+                (_) => MediaPickerScreen(
+                  targetAlbum: album,
+                  droppedAssets: [fileAsset(file.path)],
+                ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Next - 1 selected'));
+      await tester.pumpAndSettle();
+      expect(find.text('Album list'), findsOneWidget);
+      expect(readDraft(draft.id)!.items.single.afterBatch, 'batch');
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.linux,
+    }),
   );
   testWidgets(
     'drop targets are disabled behind another route',

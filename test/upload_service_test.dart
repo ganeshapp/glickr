@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,12 +11,14 @@ import 'package:glickr/core/models/upload_job.dart';
 import 'package:glickr/core/platform.dart';
 import 'package:glickr/core/services/commit_service.dart';
 import 'package:glickr/core/services/desktop_media.dart';
+import 'package:glickr/core/services/draft_store.dart';
 import 'package:glickr/core/services/git_data_service.dart';
 import 'package:glickr/core/services/media_cache_service.dart';
 import 'package:glickr/core/services/media_pipeline_service.dart';
 import 'package:glickr/core/services/upload_queue_service.dart';
 import 'package:glickr/core/services/upload_service.dart';
 import 'package:hive/hive.dart';
+import 'package:image/image.dart' as img;
 import 'package:photo_manager/photo_manager.dart';
 
 /// GitHub, reduced to the four facts [UploadService.run] needs from it: the
@@ -28,7 +31,9 @@ class _FakeGit implements GitDataService {
   int createCommitCalls = 0;
   int updateRefCalls = 0;
   int createBlobCalls = 0;
+  Future<void> Function(CancelToken?)? onCreateBlob;
   List<TreeEntry> committedEntries = const [];
+  final blobs = <String, Uint8List>{};
 
   /// Decoded text of every blob written, so a test can assert on what the
   /// captions sidecar actually says rather than only that one was written.
@@ -65,8 +70,12 @@ class _FakeGit implements GitDataService {
     void Function(int sent, int total)? onProgress,
   }) async {
     createBlobCalls++;
+    await onCreateBlob?.call(cancelToken);
+    onProgress?.call(1, 2);
     writtenBlobs.add(utf8.decode(bytes, allowMalformed: true));
-    return gitBlobSha(bytes);
+    final sha = gitBlobSha(bytes);
+    blobs[sha] = bytes;
+    return sha;
   }
 
   @override
@@ -188,6 +197,74 @@ void main() {
   TreeNode blob(String path, String sha) =>
       TreeNode(path: path, sha: sha, type: 'blob', size: 1000);
 
+  for (final platform in [
+    TargetPlatform.linux,
+    if (Platform.isMacOS) TargetPlatform.macOS,
+  ]) {
+    test('$platform publishes a mixed drop in one commit', () async {
+      debugDefaultTargetPlatformOverride = platform;
+      debugEnvironmentOverride = {'XDG_DATA_HOME': root.path};
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        debugEnvironmentOverride = null;
+      });
+      await Hive.openBox<Map>(draftBoxName);
+      final clip = File('${root.path}/First clip.MOV');
+      final photo = File('${root.path}/Still.png');
+      try {
+        final make = await Process.run('ffmpeg', [
+          '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=432x768:rate=24',
+          '-t', '1', '-c:v', 'libx264', clip.path, //
+        ]);
+        expect(make.exitCode, 0, reason: make.stderr.toString());
+      } on ProcessException {
+        markTestSkipped('FFmpeg is required to create a sample MOV');
+        return;
+      }
+      await photo.writeAsBytes(img.encodePng(img.Image(width: 80, height: 60)));
+      final original = await clip.readAsBytes();
+      final still = await photo.readAsBytes();
+      final drop = await droppedMediaAssets([clip.path, photo.path, clip.path]);
+      final draft = destination(config)..add(drop.map(DraftItem.local));
+      await draft.save();
+      await service.enqueue(
+        config: config,
+        draftId: draft.id,
+        assets: draft.local.toList(),
+        albumFolder: 'pool',
+        isNewAlbum: true,
+        coverAssetId: photo.path,
+        preset: QualityPreset.low,
+      );
+      final result = await service.run(
+        queue.loadBatches().single,
+        config: config,
+      );
+      expect(
+        result,
+        isA<UploadCommitted>(),
+        reason: result is UploadFailed ? result.message : null,
+      );
+      expect(git.updateRefCalls, 1);
+      final files = {
+        for (final e in git.committedEntries) e.path: git.blobs[e.sha]!,
+      };
+      expect(files, hasLength(3));
+      final mp4 = files.keys.singleWhere((p) => p.endsWith('.mp4'));
+      final jpg = files.keys.singleWhere((p) => p.endsWith('.jpg'));
+      expect(ascii.decode(files[mp4]!.sublist(4, 8)), 'ftyp');
+      expect(files[mp4], isNot(equals(original)));
+      expect(img.decodeJpg(files[jpg]!)?.width, 80);
+      final layout = jsonDecode(utf8.decode(files['pool/album.json']!));
+      expect(layout['order'], [mp4.split('/').last, jpg.split('/').last]);
+      expect(layout['cover'], jpg.split('/').last);
+      expect(queue.loadJobs(), isEmpty);
+      expect(readDraft(draft.id), isNull);
+      expect(await clip.readAsBytes(), original);
+      expect(await photo.readAsBytes(), still);
+    });
+  }
+
   test('a reloaded desktop queue stages MOV as MP4 in drop order', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     debugEnvironmentOverride = {'XDG_DATA_HOME': root.path};
@@ -230,6 +307,184 @@ void main() {
       ]),
     );
   });
+
+  test(
+    'an interrupted draft resumes at its unfinished video, retaining prepared files and uploaded blobs',
+    () async {
+      final media = _RecordingMedia();
+      final finished = <String>[];
+      final uploader = UploadService(
+        git: git,
+        commits: CommitService(git: git),
+        queue: queue,
+        media: media,
+        cache: _StubCache(),
+        onDraftPublished: (id) async => finished.add(id),
+      );
+      final movie = File('${root.path}/film.MOV')..writeAsBytesSync([1]);
+      final staged = File('${root.path}/first.jpg')
+        ..writeAsBytesSync([101, 102]);
+      final job = await uploader.enqueue(
+        config: config,
+        draftId: 'draft',
+        assets: [
+          fileAsset('${root.path}/first-original-gone.jpg'),
+          fileAsset(movie.path),
+          fileAsset('${root.path}/already-uploaded.jpg'),
+        ],
+        albumFolder: 'trip',
+        preset: QualityPreset.medium,
+      );
+      await queue.putBatch(job.batch.copyWith(state: UploadBatchState.running));
+      await queue.putItem(
+        job.items.first.copyWith(
+          state: UploadItemState.staged,
+          stagedBytes: 2,
+          stagedPath: staged.path,
+        ),
+      );
+      await queue.putItem(
+        job.items.last.copyWith(
+          state: UploadItemState.blobCreated,
+          stagedBytes: 1,
+          blobSha: 'existing',
+        ),
+      );
+      final events = <UploadProgress>[];
+      final outcome = await uploader.run(
+        queue.loadBatches().single,
+        config: config,
+        onProgress: events.add,
+      );
+      expect(outcome, isA<UploadCommitted>());
+      expect(finished, ['draft']);
+      expect(media.videoIds, [movie.path]);
+      expect(events.first.currentLabel, 'Preparing video 2 of 3');
+      expect(events.first.itemId, job.items[1].id);
+      expect(events.first.prepared, 2);
+      expect(events.first.uploaded, 1);
+      expect(events.first.done, 2);
+      expect(events.first.progress, greaterThan(0));
+      final upload = events.firstWhere(
+        (e) => e.currentLabel == 'Uploading photo 1 of 3',
+      );
+      expect(upload.prepared, 3);
+      expect(upload.done, 1);
+      expect(
+        events.any(
+          (e) =>
+              e.currentLabel == 'Uploading video 2 of 3' &&
+              e.itemProgress == .5,
+        ),
+        isTrue,
+      );
+      expect(events.last.committing, isTrue);
+      expect(events.last.uploaded, 3);
+      expect(events.last.progress, lessThan(1));
+      expect(git.createBlobCalls, 3); // Two new files and the sidecar.
+      expect(git.updateRefCalls, 1);
+      expect(queue.loadJobs(), isEmpty);
+    },
+  );
+
+  test(
+    'a partial staged file is replaced, and a stalled encoder has a numbered retryable error',
+    () async {
+      final media = _RecordingMedia()..failVideo = true;
+      final uploader = UploadService(
+        git: git,
+        commits: CommitService(git: git),
+        queue: queue,
+        media: media,
+        cache: _StubCache(),
+      );
+      final movie = File('${root.path}/film.mp4')..writeAsBytesSync([1]);
+      final partial = File('${root.path}/short.mp4')..writeAsBytesSync([2]);
+      final job = await uploader.enqueue(
+        config: config,
+        draftId: 'draft',
+        assets: [fileAsset(movie.path)],
+        albumFolder: 'trip',
+        preset: QualityPreset.medium,
+      );
+      await queue.putItem(
+        job.items.single.copyWith(
+          state: UploadItemState.staged,
+          stagedPath: partial.path,
+          stagedBytes: 1000,
+        ),
+      );
+      expect(
+        await uploader.run(job.batch, config: config),
+        isA<UploadFailed>(),
+      );
+      final retry = queue.loadJobs().single;
+      expect(retry.batch.state, UploadBatchState.failed);
+      expect(retry.batch.error, contains('Preparing video 1 of 1'));
+      expect(retry.items.single.error, contains('timed out'));
+      expect(git.createBlobCalls, 0);
+      media.failVideo = false;
+      expect(
+        await uploader.run(retry.batch, config: config),
+        isA<UploadCommitted>(),
+      );
+      expect(media.videoIds.length, 2);
+      expect(movie.readAsBytesSync(), [1]);
+    },
+  );
+
+  test(
+    'a cancelled HTTP transfer cannot write a late queue item, commit or consume the draft',
+    () async {
+      final started = Completer<CancelToken?>();
+      final release = Completer<void>();
+      final finished = <String>[];
+      final uploader = UploadService(
+        git: git,
+        commits: CommitService(git: git),
+        queue: queue,
+        media: _RecordingMedia(),
+        cache: _StubCache(),
+        onDraftPublished: (id) async => finished.add(id),
+      );
+      final file = File('${root.path}/ready.jpg')..writeAsBytesSync([1, 2]);
+      final job = await uploader.enqueue(
+        config: config,
+        draftId: 'draft',
+        assets: [fileAsset('/unused.jpg')],
+        albumFolder: 'trip',
+        preset: QualityPreset.medium,
+      );
+      await queue.putItem(
+        job.items.single.copyWith(
+          state: UploadItemState.staged,
+          stagedPath: file.path,
+          stagedBytes: 2,
+        ),
+      );
+      git.onCreateBlob = (token) {
+        started.complete(token);
+        return release.future;
+      };
+      var cancelled = false;
+      final run = uploader.run(
+        job.batch,
+        config: config,
+        isCancelled: () => cancelled,
+      );
+      final token = await started.future;
+      cancelled = true;
+      uploader.cancelTransfer(job.batch.id);
+      expect(token?.isCancelled, isTrue);
+      await queue.removeBatch(job.batch.id);
+      release.complete();
+      expect(await run, isA<UploadDeferred>());
+      expect(queue.loadJobs(), isEmpty);
+      expect(queue.loadItems(job.batch.id), isEmpty);
+      expect(git.createCommitCalls, 0);
+      expect(finished, isEmpty);
+    },
+  );
 
   test('a batch whose blobs are already in the tree commits nothing', () async {
     // The ref update landed but its response was lost, so all three items are
@@ -773,6 +1028,7 @@ void main() {
 
 class _RecordingMedia extends MediaPipelineService {
   final videoIds = <String>[];
+  bool failVideo = false;
 
   @override
   Future<ProcessedMedia> processVideo({
@@ -782,6 +1038,7 @@ class _RecordingMedia extends MediaPipelineService {
     void Function(double)? onProgress,
   }) async {
     videoIds.add(asset.id);
+    if (failVideo) throw const MediaProcessingException('Video timed out');
     return _stage(targetPath, true);
   }
 

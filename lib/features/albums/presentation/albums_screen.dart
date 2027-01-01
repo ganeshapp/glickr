@@ -9,6 +9,7 @@ import '../../../core/providers/album_actions_provider.dart';
 import '../../../core/providers/albums_provider.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/config_provider.dart';
+import '../../../core/services/incoming_share.dart';
 import '../../../core/services/media_pipeline_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/album_conventions.dart';
@@ -39,6 +40,7 @@ class AlbumsScreen extends ConsumerStatefulWidget {
 }
 
 class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
+  IncomingShare? _shares;
   final TextEditingController _searchController = TextEditingController();
   bool _searching = false;
   String _query = '';
@@ -47,12 +49,13 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) listenForShares(ref, () => mounted);
+      if (mounted) _shares = listenForShares(ref, () => mounted);
     });
   }
 
   @override
   void dispose() {
+    _shares?.dispose();
     _searchController.dispose();
     super.dispose();
   }

@@ -17,18 +17,29 @@ String draftScope(AppConfig config) =>
 /// A local asset carries enough data to display it immediately on relaunch.
 /// A published item only needs its stable basename. Neither is an array index.
 class DraftItem {
-  DraftItem(this.key, {this.asset, this.caption, this.keep = true});
+  DraftItem(
+    this.key, {
+    this.asset,
+    this.caption,
+    this.keep = true,
+    this.afterBatch,
+  });
   DraftItem.local(AssetEntity media) : this(media.id, asset: media);
   final String key;
   final AssetEntity? asset;
   String? caption;
   bool keep;
+  // A running job owns a fixed snapshot. New arrivals remain local for
+  // the next edit, even when this job completes while the app is closed.
+  String? afterBatch;
+  String get identity => sharedFileFingerprint(key) ?? key;
   bool get local => asset != null;
   bool get video => asset?.type == AssetType.video;
   Map<String, dynamic> toMap() => {
     'key': key,
     'caption': caption,
     'keep': keep,
+    if (afterBatch != null) 'afterBatch': afterBatch,
     if (asset != null) ...{
       'type': asset!.typeInt,
       'w': asset!.width,
@@ -43,6 +54,7 @@ class DraftItem {
     m['key'],
     caption: m['caption'],
     keep: m['keep'] ?? true,
+    afterBatch: m['afterBatch'],
     asset:
         m['type'] == null
             ? null
@@ -69,6 +81,8 @@ class AlbumDraft {
     this.note,
     this.summary,
     this.cover,
+    this.publishedBatchId,
+    this.incomingBatchIds = const [],
     List<DraftItem>? items,
     String? id,
     this.modified = 0,
@@ -76,6 +90,8 @@ class AlbumDraft {
        items = items ?? [];
   final String id;
   final String scope;
+  final String? publishedBatchId;
+  List<String> incomingBatchIds;
   final String? folder;
   final bool inbox;
   int modified;
@@ -101,7 +117,12 @@ class AlbumDraft {
     final names = album.allInDisplayOrder.map((i) => i.name).toSet();
     items.removeWhere((i) => !i.local && !names.contains(i.key));
     names.removeAll(items.map((i) => i.key));
-    items.addAll(names.map(DraftItem.new));
+    // On the first edit after a running upload, start with the published order.
+    if (publishedBatchId != null && items.every((i) => i.local)) {
+      items.insertAll(0, names.map(DraftItem.new));
+    } else {
+      items.addAll(names.map(DraftItem.new));
+    }
     if (cover != null && !items.any((i) => i.key == cover)) cover = null;
   }
 
@@ -120,16 +141,20 @@ class AlbumDraft {
     return first;
   }
 
-  int add(Iterable<DraftItem> entries) {
-    final known = {for (final e in items) e.key: e};
+  int add(Iterable<DraftItem> entries, {String? afterBatch}) {
+    final known = {for (final e in items) e.identity: e};
     var count = 0;
     for (final e in entries) {
-      final existing = known[e.key];
+      final existing = known[e.identity];
       if (existing != null) {
-        existing.keep = true;
+        // Replaying a share must not undo the user's Leave out choices.
+        if (!isSharedCopy(existing.key) && afterBatch == null) {
+          existing.keep = true;
+        }
         continue;
       }
-      known[e.key] = e;
+      known[e.identity] = e;
+      e.afterBatch = afterBatch;
       items.add(e);
       count++;
     }
@@ -167,6 +192,8 @@ class AlbumDraft {
   Map<String, dynamic> toMap() => {
     'id': id,
     'scope': scope,
+    if (publishedBatchId != null) 'publishedBatchId': publishedBatchId,
+    if (incomingBatchIds.isNotEmpty) 'incomingBatchIds': incomingBatchIds,
     'folder': folder,
     'inbox': inbox,
     'modified': modified,
@@ -180,6 +207,8 @@ class AlbumDraft {
   factory AlbumDraft.fromMap(Map m) => AlbumDraft(
     id: m['id'],
     scope: m['scope'],
+    publishedBatchId: m['publishedBatchId'],
+    incomingBatchIds: List<String>.from(m['incomingBatchIds'] ?? const []),
     folder: m['folder'],
     inbox: m['inbox'],
     modified: m['modified'],
@@ -233,13 +262,17 @@ AlbumDraft destination(AppConfig config, {Album? album, bool inbox = false}) {
 Future<void> moveFromInbox(
   AlbumDraft inbox,
   AlbumDraft target,
-  Set<String> ids,
-) async {
+  Set<String> ids, {
+  String? afterBatch,
+}) async {
   if (!inbox.inbox || target.inbox || inbox.scope != target.scope) {
     throw ArgumentError('Invalid destination');
   }
   target.add(
-    inbox.items.where((i) => ids.contains(i.key)).map((i) => i..keep = true),
+    inbox.items
+        .where((i) => ids.contains(i.key))
+        .map((i) => DraftItem.fromMap(i.toMap())..keep = true),
+    afterBatch: afterBatch,
   );
   await target.save();
   inbox.items.removeWhere((i) => ids.contains(i.key));
@@ -248,6 +281,7 @@ Future<void> moveFromInbox(
   } else {
     await inbox.save();
   }
+  await releaseUnreferenced(ids);
 }
 
 /// Only Android shares are copied. Never unlink a desktop original or a
@@ -269,13 +303,53 @@ Future<void> releaseUnreferenced(Iterable<String> ids) async {
   }
 }
 
-Future<void> finishDraft(String id) async {
+Future<void> finishDraft(String id, {String? batchId, String? folder}) async {
   if (!Hive.isBoxOpen(draftBoxName)) return;
   final draft = readDraft(id);
   if (draft == null) return;
-  await draftBox.delete(id);
+  if (batchId != null && draft.publishedBatchId == batchId) return;
+  final additions =
+      batchId == null
+          ? <DraftItem>[]
+          : draft.items
+              .where((item) => item.local && item.afterBatch == batchId)
+              .toList();
+  if (additions.isEmpty) {
+    await draftBox.delete(id);
+  } else {
+    // Replace in a single Hive write. If cleanup is interrupted, the
+    // publishedBatchId prevents a restart from deleting the new draft.
+    for (final item in additions) {
+      item.afterBatch = null;
+    }
+    await AlbumDraft(
+      id: id,
+      scope: draft.scope,
+      preset: draft.preset,
+      folder: folder!,
+      title: draft.title,
+      items: additions,
+      publishedBatchId: batchId,
+      incomingBatchIds: draft.incomingBatchIds,
+    ).save();
+  }
   await releaseUnreferenced(draft.local.map((a) => a.id));
 }
+
+bool isSharedCopy(String key) =>
+    p.isAbsolute(key) && p.basename(p.dirname(key)) == 'draft_media';
+
+final _digestSuffix = RegExp(r'-([0-9a-f]{64})$');
+String? sharedFileFingerprint(String path) =>
+    isSharedCopy(path)
+        ? _digestSuffix.firstMatch(p.basenameWithoutExtension(path))?.group(1)
+        : null;
+
+String mediaIdentity(AssetEntity asset) =>
+    sharedFileFingerprint(asset.id) ?? asset.id;
+
+Future<void> cleanIncomingCopies(List<AssetEntity> files) =>
+    releaseUnreferenced(files.map((a) => a.id));
 
 /// Stable per-batch paths make a replay safe across process death. Copy before
 /// acknowledgement because the provider's URI grant may be short lived.

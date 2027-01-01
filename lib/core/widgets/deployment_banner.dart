@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/deployment_provider.dart';
+import '../providers/upload_provider.dart';
 import '../services/deployment_service.dart';
 import '../utils/external_url.dart';
 
@@ -9,7 +10,11 @@ class DeploymentBanner extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final status = ref.watch(deploymentProvider);
-    if (status == null) return const SizedBox.shrink();
+    // Until a commit lands, this status belongs to an earlier upload.
+    if (status == null ||
+        ref.watch(uploadQueueNotifierProvider.select((q) => q.hasWork))) {
+      return const SizedBox.shrink();
+    }
     final tracker = ref.read(deploymentProvider.notifier);
     final live = status.phase == DeploymentPhase.live;
     final failed = status.phase == DeploymentPhase.failed;

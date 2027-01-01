@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -64,27 +66,32 @@ void main() {
   });
 
   group('draining the queue', () {
-    test('a manual retry attempts a permanently failing batch exactly once',
-        () async {
-      queue.batches['b1'] = batch('b1', state: UploadBatchState.failed);
-      // What UploadService does when nothing in the batch can be prepared: it
-      // rewrites the batch as failed WITHOUT burning an attempt, so the batch
-      // record is byte-for-byte re-selectable next iteration.
-      uploads.onRun = (b) async {
-        await queue.putBatch(
-          b.copyWith(state: UploadBatchState.failed, error: 'nothing to send'),
-        );
-        return const UploadFailed('nothing to send');
-      };
+    test(
+      'a manual retry attempts a permanently failing batch exactly once',
+      () async {
+        queue.batches['b1'] = batch('b1', state: UploadBatchState.failed);
+        // What UploadService does when nothing in the batch can be prepared: it
+        // rewrites the batch as failed WITHOUT burning an attempt, so the batch
+        // record is byte-for-byte re-selectable next iteration.
+        uploads.onRun = (b) async {
+          await queue.putBatch(
+            b.copyWith(
+              state: UploadBatchState.failed,
+              error: 'nothing to send',
+            ),
+          );
+          return const UploadFailed('nothing to send');
+        };
 
-      container = boot();
-      await settle(container);
-      uploads.runs.clear();
+        container = boot();
+        await settle(container);
+        uploads.runs.clear();
 
-      await container.read(uploadQueueNotifierProvider.notifier).retryAll();
+        await container.read(uploadQueueNotifierProvider.notifier).retryAll();
 
-      expect(uploads.runs, ['b1']);
-    });
+        expect(uploads.runs, ['b1']);
+      },
+    );
 
     test('a manual retry attempts each failing batch once, not the first one '
         'forever', () async {
@@ -120,44 +127,151 @@ void main() {
   });
 
   group('cancelling', () {
-    test('clears the waiting state instead of parking the tray on it',
-        () async {
-      queue.batches['b1'] = batch('b1');
-      container = boot();
-      final notifier = container.read(uploadQueueNotifierProvider.notifier);
+    test(
+      'clears the waiting state instead of parking the tray on it',
+      () async {
+        queue.batches['b1'] = batch('b1');
+        container = boot();
+        final notifier = container.read(uploadQueueNotifierProvider.notifier);
 
-      // The real service only samples isCancelled at item boundaries, so its
-      // 'Cancelled' deferral lands AFTER cancelAll has emptied the queue.
-      uploads.onRun = (b) async {
-        await notifier.cancelAll();
-        return const UploadDeferred('Cancelled');
-      };
+        // The real service only samples isCancelled at item boundaries, so its
+        // 'Cancelled' deferral lands AFTER cancelAll has emptied the queue.
+        uploads.onRun = (b) async {
+          await notifier.cancelAll();
+          return const UploadDeferred('Cancelled');
+        };
 
-      await settle(container);
+        await settle(container);
 
-      final state = container.read(uploadQueueNotifierProvider);
-      expect(state.waitingReason, isNull);
-      expect(state.isWaiting, isFalse);
-      expect(state.jobs, isEmpty);
-    });
+        final state = container.read(uploadQueueNotifierProvider);
+        expect(state.waitingReason, isNull);
+        expect(state.isWaiting, isFalse);
+        expect(state.jobs, isEmpty);
+      },
+    );
 
-    test('cancelling the waiting batch clears the reason it was waiting for',
-        () async {
-      queue.batches['b1'] = batch('b1');
-      uploads.onRun = (b) async =>
-          const UploadDeferred('Waiting for a connection');
+    test(
+      'cancelling the waiting batch clears the reason it was waiting for',
+      () async {
+        queue.batches['b1'] = batch('b1');
+        uploads.onRun =
+            (b) async => const UploadDeferred('Waiting for a connection');
 
-      container = boot();
-      await settle(container);
-      expect(container.read(uploadQueueNotifierProvider).waitingReason,
-          'Waiting for a connection');
+        container = boot();
+        await settle(container);
+        expect(
+          container.read(uploadQueueNotifierProvider).waitingReason,
+          'Waiting for a connection',
+        );
 
-      await container
-          .read(uploadQueueNotifierProvider.notifier)
-          .cancelBatch('b1');
+        await container
+            .read(uploadQueueNotifierProvider.notifier)
+            .cancelBatch('b1');
 
-      expect(container.read(uploadQueueNotifierProvider).waitingReason, isNull);
-    });
+        expect(
+          container.read(uploadQueueNotifierProvider).waitingReason,
+          isNull,
+        );
+      },
+    );
+  });
+
+  group('interrupted work', () {
+    test(
+      'a cancelled, unresponsive upload cannot hold or revive the next draft',
+      () async {
+        queue.batches['b1'] = batch('b1', state: UploadBatchState.running);
+        final stalled = Completer<UploadOutcome>();
+        final started = Completer<void>();
+        late bool Function() oldCancelled;
+        uploads.captureCancellation = (check) => oldCancelled = check;
+        uploads.onRun = (b) async {
+          if (b.id == 'b1') {
+            uploads.captureCancellation = null;
+            started.complete();
+            return stalled.future;
+          }
+          await queue.putBatch(b.copyWith(state: UploadBatchState.failed));
+          return const UploadFailed('second draft');
+        };
+        container = boot();
+        final notifier = container.read(uploadQueueNotifierProvider.notifier);
+        await started.future;
+        expect(
+          container.read(uploadQueueNotifierProvider).canCancelBatch('b1'),
+          isTrue,
+        );
+        await notifier.cancelBatch('b1');
+        expect(queue.batches, isEmpty);
+        final second = batch('b2');
+        await queue.putBatch(second);
+        await notifier.enqueueJob(UploadJob(batch: second, items: const []));
+        await notifier.process().timeout(const Duration(seconds: 3));
+        expect(uploads.runs, ['b1', 'b2']);
+        expect(oldCancelled(), isTrue);
+        stalled.complete(const UploadDeferred('obsolete'));
+        await Future<void>.delayed(Duration.zero);
+        final state = container.read(uploadQueueNotifierProvider);
+        expect(state.isWaiting, isFalse);
+        expect(state.jobs.single.batch.id, 'b2');
+        expect(state.hasFailures, isTrue);
+        await notifier.cancelBatch('b2');
+        expect(container.read(uploadQueueNotifierProvider).hasWork, isFalse);
+      },
+    );
+
+    test(
+      'cancelling during the Wi-Fi check cannot start a removed upload',
+      () async {
+        queue.batches['b1'] = batch('b1');
+        final probe = Completer<List<ConnectivityResult>>();
+        final started = Completer<void>();
+        container = boot(
+          config: AppConfig(
+            repoOwner: 'gapp',
+            repoName: 'albums',
+            wifiOnlyUploads: true,
+          ),
+        );
+        final notifier = container.read(uploadQueueNotifierProvider.notifier);
+        notifier.connectivityProbe = () {
+          if (!started.isCompleted) started.complete();
+          return probe.future;
+        };
+        await started.future;
+        await notifier.cancelBatch('b1');
+        probe.complete([ConnectivityResult.wifi]);
+        await notifier.process();
+        expect(uploads.runs, isEmpty);
+        expect(queue.batches, isEmpty);
+        expect(container.read(uploadQueueNotifierProvider).hasWork, isFalse);
+      },
+    );
+
+    test(
+      'a committing or already landed draft stays locked through cleanup',
+      () {
+        final active = batch('b1');
+        final landed = batch('b2').copyWith(landedSha: 'commit');
+        final state = UploadQueueState(
+          jobs: [
+            UploadJob(batch: active, items: const []),
+            UploadJob(batch: landed, items: const []),
+          ],
+          activeBatchId: 'b1',
+          progress: const UploadProgress(
+            batchId: 'b1',
+            albumFolder: 'trip',
+            progress: .98,
+            done: 2,
+            total: 2,
+            committing: true,
+          ),
+        );
+        expect(state.canCancelBatch('b1'), isFalse);
+        expect(state.canCancelBatch('b2'), isFalse);
+      },
+    );
   });
 
   group('wifi-only uploads', () {
@@ -179,8 +293,10 @@ void main() {
       await notifier.process();
 
       expect(uploads.runs, isEmpty);
-      expect(container.read(uploadQueueNotifierProvider).waitingReason,
-          'Waiting for Wi-Fi');
+      expect(
+        container.read(uploadQueueNotifierProvider).waitingReason,
+        'Waiting for Wi-Fi',
+      );
       // No attempt burned: the batch must be untouched for the resume.
       expect(queue.batches['b1']!.attempts, 0);
       expect(queue.batches['b1']!.state, UploadBatchState.queued);
@@ -233,9 +349,8 @@ class _FakeQueueService implements UploadQueueService {
   final Map<String, UploadBatch> batches = {};
 
   @override
-  List<UploadJob> loadJobs() => batches.values
-      .map((b) => UploadJob(batch: b, items: const []))
-      .toList();
+  List<UploadJob> loadJobs() =>
+      batches.values.map((b) => UploadJob(batch: b, items: const [])).toList();
 
   @override
   Future<void> putBatch(UploadBatch batch) async {
@@ -256,6 +371,7 @@ class _FakeQueueService implements UploadQueueService {
 
 class _FakeUploadService implements UploadService {
   final List<String> runs = [];
+  void Function(bool Function())? captureCancellation;
   Future<UploadOutcome> Function(UploadBatch batch)? onRun;
 
   @override
@@ -266,6 +382,7 @@ class _FakeUploadService implements UploadService {
     bool Function()? isCancelled,
   }) async {
     runs.add(batch.id);
+    captureCancellation?.call(isCancelled!);
     if (runs.length > _runCeiling) {
       throw StateError('drain did not terminate: ${runs.length} runs');
     }

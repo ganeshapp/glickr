@@ -24,6 +24,7 @@ void main() {
       ],
       child: MaterialApp(
         navigatorKey: appNavigatorKey,
+        navigatorObservers: [popupObserver],
         theme: AppTheme.lightTheme,
         builder: (context, child) => RootOverlay(child: child),
         home: Scaffold(
@@ -103,6 +104,10 @@ void main() {
     // the tray cannot resolve a Navigator, "Retry all", "Cancel all" and
     // per-item status are unreachable and a stuck batch can never be cleared.
     expect(find.text('Nothing uploading'), findsOneWidget);
+    expect(find.textContaining('No connection'), findsNothing);
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('No connection'), findsOneWidget);
   });
 }
 

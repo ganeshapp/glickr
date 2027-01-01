@@ -12,3 +12,18 @@ import 'package:flutter/widgets.dart';
 /// Anything mounted below a route should keep using `Navigator.of(context)`:
 /// that respects nested navigators, this deliberately does not.
 final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
+
+/// Let sheets and dialogs use the whole screen. Keep the tray mounted so
+/// it can still listen for progress while a sheet is open.
+final popupObserver = PopupObserver();
+
+class PopupObserver extends NavigatorObserver {
+  final visible = ValueNotifier(false);
+
+  @override
+  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      visible.value = topRoute is PopupRoute;
+    });
+  }
+}

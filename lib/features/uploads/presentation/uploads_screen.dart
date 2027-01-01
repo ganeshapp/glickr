@@ -4,6 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/models/upload_job.dart';
 import '../../../core/providers/upload_provider.dart';
 import '../../../core/services/media_pipeline_service.dart';
+import '../../../core/services/desktop_media.dart';
+import '../../../core/services/draft_store.dart';
+import '../../drafts/editor.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/album_conventions.dart';
 import '../../../core/widgets/empty_state.dart';
@@ -13,13 +16,29 @@ import '../../../core/widgets/empty_state.dart';
 /// [context] must sit below a Navigator. The tray cannot supply one of its own
 /// - it is mounted above the app's Navigator - so it resolves one first; see
 /// `upload_tray.dart`.
-Future<void> showUploadsSheet(BuildContext context) {
-  return showModalBottomSheet<void>(
+Future<void> showUploadsSheet(BuildContext context) async {
+  final navigator = Navigator.of(context);
+  final id = await showModalBottomSheet<String>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
     builder: (_) => const UploadsScreen(),
   );
+  if (id == null || !navigator.mounted || readDraft(id) == null) return;
+  final route = 'draft/$id';
+  var alreadyOpen = false;
+  navigator.popUntil((r) {
+    alreadyOpen = r.settings.name == route;
+    return true;
+  });
+  if (!alreadyOpen) {
+    await navigator.push(
+      MaterialPageRoute<void>(
+        settings: RouteSettings(name: route),
+        builder: (_) => DraftEditor(id: id),
+      ),
+    );
+  }
 }
 
 /// The full queue: every batch, every file, and what happened to it.
@@ -170,7 +189,7 @@ class _Header extends ConsumerWidget {
           if (hasActions)
             Row(
               children: [
-                if (state.hasFailures)
+                if (state.hasFailures || state.isWaiting)
                   TextButton(
                     onPressed:
                         () =>
@@ -182,7 +201,12 @@ class _Header extends ConsumerWidget {
                 if (state.hasWork)
                   TextButton(
                     style: TextButton.styleFrom(foregroundColor: scheme.error),
-                    onPressed: () => _confirmCancelAll(context, ref),
+                    onPressed:
+                        state.jobs.every(
+                              (j) => state.canCancelBatch(j.batch.id),
+                            )
+                            ? () => _confirmCancelAll(context, ref)
+                            : null,
                     child: const Text('Cancel all'),
                   ),
               ],
@@ -220,12 +244,14 @@ Future<void> _confirmCancelAll(BuildContext context, WidgetRef ref) async {
           ],
         ),
   );
-  if (stop != true) return;
+  if (stop != true || !context.mounted) return;
 
   await ref.read(uploadQueueNotifierProvider.notifier).cancelAll();
   // There is nothing left to look at, and an empty sheet sitting open reads as
   // if the tap never registered.
-  if (context.mounted) await Navigator.of(context).maybePop();
+  if (context.mounted && !ref.read(uploadQueueNotifierProvider).hasWork) {
+    await Navigator.of(context).maybePop();
+  }
 }
 
 class _JobHeader extends ConsumerWidget {
@@ -236,6 +262,9 @@ class _JobHeader extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = context.colorScheme;
+    final state = ref.watch(uploadQueueNotifierProvider);
+    final progress =
+        state.activeBatchId == job.batch.id ? state.progress : null;
     final error =
         job.batch.state == UploadBatchState.failed ? job.batch.error : null;
 
@@ -249,7 +278,7 @@ class _JobHeader extends ConsumerWidget {
               Expanded(
                 child: Text(
                   albumTitle(job.batch.albumFolder),
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: context.textTheme.titleSmall,
                 ),
@@ -258,31 +287,51 @@ class _JobHeader extends ConsumerWidget {
               Text(
                 job.batch.metadataOnly
                     ? 'Album edits'
-                    : '${job.completed} of ${job.total}',
+                    : '${job.total} ${job.total == 1 ? "item" : "items"}',
                 style: AppTheme.mono(context, size: 12),
               ),
             ],
           ),
-          if (error != null) ...[
-            const SizedBox(height: 4),
-            // The raw message rather than a friendly stand-in: it is the only
-            // clue the user gets about why five attempts failed, and
-            // "something went wrong" is not something anybody can act on.
+          if (progress != null) ...[
+            const SizedBox(height: 6),
+            Text(progress.currentLabel ?? 'Getting ready'),
+            if (!job.batch.metadataOnly)
+              Text(
+                '${progress.prepared} ready · ${progress.uploaded} uploaded',
+                style: context.textTheme.bodySmall,
+              ),
+            const SizedBox(height: 6),
+            LinearProgressIndicator(value: progress.progress),
+          ],
+          if (error != null)
             Text(
               error,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
               style: context.textTheme.bodySmall?.copyWith(color: scheme.error),
             ),
-            if (job.batch.draftId != null && job.batch.landedSha == null)
-              TextButton(
-                onPressed:
-                    () => ref
-                        .read(uploadQueueNotifierProvider.notifier)
-                        .cancelBatch(job.batch.id),
-                child: const Text('Remove from queue and keep draft'),
+          if (job.batch.draftId != null && state.canCancelBatch(job.batch.id))
+            TextButton(
+              onPressed: () async {
+                final navigator = Navigator.of(context);
+                final route = ModalRoute.of(context);
+                final queue = ProviderScope.containerOf(context, listen: false);
+                await ref
+                    .read(uploadQueueNotifierProvider.notifier)
+                    .cancelBatch(job.batch.id);
+                if (navigator.mounted &&
+                    route is PopupRoute &&
+                    route.isCurrent &&
+                    !queue
+                        .read(uploadQueueNotifierProvider)
+                        .containsDraft(job.batch.draftId!)) {
+                  navigator.pop(job.batch.draftId);
+                }
+              },
+              child: Text(
+                error == null
+                    ? 'Stop and edit draft'
+                    : 'Remove from queue and keep draft',
               ),
-          ],
+            ),
         ],
       ),
     );
@@ -299,13 +348,18 @@ class _ItemTile extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = context.colorScheme;
     final appColors = context.appColors;
+    final progress = ref.watch(uploadQueueNotifierProvider).progress;
+    final active =
+        progress?.itemId == item.id && progress?.batchId == job.batch.id;
+    final pct = progress?.itemProgress;
     final failed = item.state == UploadItemState.failed || item.error != null;
 
     final (String label, Color color) = switch (item.state) {
-      UploadItemState.pending when item.error != null => (
-        item.error!,
-        scheme.error,
+      _ when active => (
+        pct == null ? 'In progress' : '${(pct * 100).round()}%',
+        scheme.primary,
       ),
+      _ when item.error != null => (item.error!, scheme.error),
       UploadItemState.pending => ('Waiting', scheme.onSurfaceVariant),
       UploadItemState.staged => (
         _withSize('Ready', item.stagedBytes),
@@ -319,25 +373,32 @@ class _ItemTile extends ConsumerWidget {
       _ => (item.error ?? "This one didn't upload", scheme.error),
     };
 
+    final path = item.sourceAssetId;
+    final icon = Icon(
+      item.isVideo ? Icons.videocam_rounded : Icons.image_rounded,
+      size: 20,
+      color: failed ? scheme.error : scheme.onSurfaceVariant,
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 6, 8, 6),
       child: Row(
         children: [
-          // A placeholder, not the real thumbnail: the source asset can be
-          // deleted from the gallery between queueing and uploading, so a real
-          // preview would be a broken tile about as often as a picture.
           Container(
             width: 40,
             height: 40,
+            clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(
               color: scheme.surfaceContainerHighest,
               borderRadius: BorderRadius.circular(10),
             ),
-            child: Icon(
-              item.isVideo ? Icons.videocam_rounded : Icons.image_rounded,
-              size: 20,
-              color: failed ? scheme.error : scheme.onSurfaceVariant,
-            ),
+            child:
+                path != null && isSharedCopy(path)
+                    ? Image(
+                      image: assetThumbnail(fileAsset(path), 120),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => icon,
+                    )
+                    : icon,
           ),
           const SizedBox(width: 12),
           Expanded(

@@ -130,4 +130,78 @@ void main() {
       expect(original.readAsStringSync(), 'kept');
     },
   );
+
+  DraftItem shared(int id, String batch) {
+    final digest = id.toRadixString(16).padLeft(64, '0');
+    final path =
+        '/app/draft_media/$batch-00000001-$digest.${id.isEven ? "jpg" : "mp4"}';
+    return DraftItem.local(fileAsset(path));
+  }
+
+  test(
+    'Repeated shares deduplicate by content and preserve Leave out',
+    () async {
+      for (final n in [23, 5]) {
+        final d = destination(config);
+        d.add(List.generate(n, (i) => shared(i, 'original')));
+        d.items.first.keep = false;
+        await d.save();
+        final saved = readDraft(d.id)!;
+        final added = saved.add(
+          List.generate(n == 5 ? 4 : n, (i) => shared(i, 'retry')),
+        );
+        expect(added, 0);
+        expect(saved.items.length, n);
+        expect(saved.kept.length, n - 1);
+        expect(saved.add([shared(n, 'retry'), shared(n, 'alias')]), 1);
+      }
+    },
+  );
+
+  test(
+    'Adding directly and from Inbox during upload keeps the next edit separate',
+    () async {
+      final d = destination(config)..title = 'Underwater Hockey';
+      d.add(List.generate(23, (i) => shared(i, 'first')));
+      await d.save();
+      final inbox = destination(config, inbox: true)..add([
+        shared(1, 'later'),
+        shared(23, 'later')..caption = 'New clip',
+        shared(24, 'later'),
+      ]);
+      await inbox.save();
+      await moveFromInbox(
+        inbox,
+        d,
+        inbox.items.map((i) => i.key).toSet(),
+        afterBatch: 'job',
+      );
+      expect(readDraft(inbox.id), isNull);
+      final queued = readDraft(d.id)!;
+      queued.add([shared(25, 'third'), shared(26, 'third')], afterBatch: 'job');
+      await queued.save();
+      // Stopping the job and editing instead would have access to all 27.
+      expect(readDraft(d.id)!.kept.length, 27);
+      await Hive.close();
+      await Hive.openBox<Map>(draftBoxName);
+      for (var i = 0; i < 2; i++) {
+        await finishDraft(d.id, batchId: 'job', folder: 'underwater_hockey');
+      }
+      final next = readDraft(d.id)!;
+      expect(next.folder, 'underwater_hockey');
+      expect(next.kept.length, 4);
+      expect(next.items.first.caption, 'New clip');
+      expect(next.items.every((e) => e.afterBatch == null), isTrue);
+      final album = Album(
+        folder: next.folder!,
+        items: [MediaItem(name: 'original.jpg', blobSha: 'abc')],
+      );
+      final edit = destination(config, album: album);
+      expect(edit.id, d.id);
+      expect(edit.items.first.key, 'original.jpg');
+      expect(edit.items.length, 5);
+      await finishDraft(d.id, batchId: 'later', folder: next.folder);
+      expect(readDraft(d.id), isNull);
+    },
+  );
 }

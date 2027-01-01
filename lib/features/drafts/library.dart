@@ -15,6 +15,7 @@ import '../../core/services/desktop_media.dart';
 import '../../core/services/draft_store.dart';
 import '../../core/services/incoming_share.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/utils/album_conventions.dart';
 import '../../core/widgets/remote_media.dart';
 import '../uploads/presentation/uploads_screen.dart';
 import 'editor.dart';
@@ -151,13 +152,10 @@ Future<AlbumDraft?> chooseDestination(
                         title: Text(draft.label),
                         subtitle: Text(
                           queue.containsDraft(draft.id)
-                              ? 'In upload queue'
+                              ? 'In upload queue · Save for the next edit'
                               : itemCount(draft.kept.length),
                         ),
-                        onTap:
-                            queue.containsDraft(draft.id)
-                                ? null
-                                : () => choose(draft),
+                        onTap: () => choose(currentDestination(draft)),
                       ),
                     if (ready.isNotEmpty) heading('Published albums'),
                     for (final album in ready)
@@ -175,6 +173,39 @@ Future<AlbumDraft?> chooseDestination(
         ),
   );
 }
+
+// A publish can finish while the picker is on screen. Never put the
+// just-published selection back into the next draft.
+AlbumDraft currentDestination(AlbumDraft draft) {
+  if (draft.modified == 0) return draft;
+  return readDraft(draft.id) ??
+      AlbumDraft(
+        scope: draft.scope,
+        preset: draft.preset,
+        title: draft.title,
+        folder: draft.folder ?? folderNameFor(draft.title),
+      );
+}
+
+String? queuedBatch(WidgetRef ref, String draftId) =>
+    ref
+        .read(uploadQueueNotifierProvider)
+        .jobs
+        .where((j) => j.batch.draftId == draftId)
+        .firstOrNull
+        ?.batch
+        .id;
+
+String _queuedLabel(AlbumDraft draft, UploadQueueState queue) {
+  final job = queue.jobs.firstWhere((j) => j.batch.draftId == draft.id);
+  final extra = draft.items.where((i) => i.afterBatch == job.batch.id).length;
+  final status =
+      job.batch.error == null ? 'In upload queue' : 'Needs attention';
+  return extra == 0 ? status : '$status · $extra for the next edit';
+}
+
+String queueNotice(AlbumDraft draft) =>
+    'Saved to ${draft.label}. Publish these additions after the current upload.';
 
 Future<void> openDraft(
   BuildContext context,
@@ -206,9 +237,11 @@ Future<AlbumDraft?> collect(
   String? draftId,
   int failed = 0,
   bool incoming = false,
+  List<String> incomingBatchIds = const [],
 }) async {
   final config = ref.read(configNotifierProvider);
   if (config == null) return null;
+  final unique = {for (final a in assets) mediaIdentity(a): a};
   AlbumDraft? draft;
   if (draftId != null) {
     draft = readDraft(draftId);
@@ -218,7 +251,7 @@ Future<AlbumDraft?> collect(
     draft = await chooseDestination(
       context,
       ref,
-      assets.length,
+      unique.length,
       failed: failed,
     );
     // Swiping down after sharing shouldn't throw the selection away.
@@ -228,20 +261,25 @@ Future<AlbumDraft?> collect(
   if (draft.scope != draftScope(ref.read(configNotifierProvider) ?? config)) {
     return null;
   }
-  if (ref.read(uploadQueueNotifierProvider).containsDraft(draft.id)) {
-    if (!incoming) {
-      notice(context, 'This album is publishing. Try again when it finishes.');
-      return null;
-    }
-    draft = destination(config, inbox: true);
+  final batch = queuedBatch(ref, draft.id);
+  final added = draft.add(
+    unique.values.map(DraftItem.local),
+    afterBatch: batch,
+  );
+  if (incomingBatchIds.isNotEmpty) {
+    draft.incomingBatchIds =
+        {...draft.incomingBatchIds, ...incomingBatchIds}.toList();
   }
-  final added = draft.add(assets.map(DraftItem.local));
   await draft.save();
-  if (context.mounted && (draft.inbox || added < assets.length)) {
+  if (incoming) await cleanIncomingCopies(assets);
+  if (context.mounted &&
+      (draft.inbox || added < assets.length || batch != null)) {
     notice(
       context,
       added == 0
           ? 'Already in ${draft.label}'
+          : batch != null
+          ? queueNotice(draft)
           : 'Added ${itemCount(added)} to ${draft.label}',
     );
   }
@@ -250,70 +288,164 @@ Future<AlbumDraft?> collect(
 
 /// Mounted once the repo and navigator are available. Android retains its
 /// private copy through authentication and any interrupted import.
-void listenForShares(WidgetRef ref, bool Function() mounted) {
-  if (!Platform.isAndroid) return;
-  unawaited(
-    IncomingShare.listen((batch, paths, failed) async {
-      if (!mounted()) return;
+IncomingShare? listenForShares(WidgetRef ref, bool Function() mounted) {
+  if (!Platform.isAndroid) return null;
+  RecentShare? recent;
+  OverlayEntry? progress;
+  var message = '';
+
+  // A share can arrive while the editor or another route covers the library.
+  // Use the root overlay for a small, non-modal progress indicator.
+  void showProgress(String text) {
+    message = text;
+    if (text.isEmpty) {
+      progress?.remove();
+      progress?.dispose();
+      progress = null;
+      return;
+    }
+    if (progress != null) {
+      progress!.markNeedsBuild();
+      return;
+    }
+    final overlay = appNavigatorKey.currentState?.overlay;
+    if (overlay == null || !mounted()) return;
+    progress = OverlayEntry(
+      builder:
+          (context) => Positioned(
+            left: 12,
+            right: 12,
+            top: 8,
+            child: IgnorePointer(
+              child: SafeArea(
+                child: Center(
+                  child: Material(
+                    elevation: 6,
+                    borderRadius: BorderRadius.circular(20),
+                    color:
+                        Theme.of(context).colorScheme.surfaceContainerHighest,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox.square(
+                            dimension: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 12),
+                          Flexible(
+                            child: Text(message, semanticsLabel: message),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+    );
+    overlay.insert(progress!);
+  }
+
+  final subscription = IncomingShare(
+    onProgress: (done, total) {
+      showProgress(total == 0 ? '' : 'Reading shared media · $done of $total');
+    },
+    onError: () {
+      showProgress('');
       final context = appNavigatorKey.currentState?.overlay?.context;
-      if (context == null) return;
+      if (mounted() && context != null) {
+        notice(
+          context,
+          'Couldn’t save the shared media. Reopen Glickr to retry.',
+        );
+      }
+    },
+    onBatch: (batch, paths, failed) async {
+      final context = appNavigatorKey.currentState?.overlay?.context;
+      if (!mounted() || context == null) return;
+      // A process death between saving the draft and Android deleting its
+      // temporary copies must not prompt for this same delivery again.
+      if (draftBox.values.any(
+        (d) => (d['incomingBatchIds'] as List?)?.contains(batch) == true,
+      )) {
+        await IncomingShare.acknowledge(batch);
+        return;
+      }
       if (paths.isEmpty) {
         notice(
           context,
           'Couldn’t read the shared media. Try sharing a photo or video again.',
         );
+        // No readable copies exist to recover in this failed batch.
         await IncomingShare.acknowledge(batch);
         return;
       }
+
+      showProgress('Preparing ${itemCount(paths.length)}…');
+      final List<AssetEntity> items;
       try {
-        final items = await copyIncoming(batch, paths);
-        if (!mounted() || !context.mounted) return;
-        final known = {
-          for (final d in draftBox.values)
-            for (final i in d['items']) i['key'],
-        };
-        final pending = items.where((a) => !known.contains(a.id)).toList();
-        if (pending.isEmpty) {
-          await IncomingShare.acknowledge(batch);
-          return;
-        }
-        final draft = await collect(
-          context,
-          ref,
-          pending,
-          failed: failed,
-          incoming: true,
-        );
-        if (draft == null) return;
-        await IncomingShare.acknowledge(batch);
-        if (!mounted() || !context.mounted || draft.inbox) return;
-        // Don't hold the share channel until the user leaves the editor.
-        final navigator = Navigator.of(context);
-        var alreadyOpen = false;
-        // Check only the top route, without popping anything.
-        navigator.popUntil((r) {
-          alreadyOpen = r.settings.name == 'draft/${draft.id}';
-          return true;
-        });
-        if (alreadyOpen) {
-          notice(
-            context,
-            'Added ${itemCount(pending.length)} to ${draft.label}',
-          );
-        } else {
-          unawaited(openDraft(context, ref, draft));
-        }
-      } catch (_) {
-        if (context.mounted) {
-          notice(
-            context,
-            'Couldn’t save this selection. Reopen Glickr to retry.',
-          );
-        }
-        rethrow;
+        items = await copyIncoming(batch, paths);
+      } finally {
+        showProgress('');
       }
-    }),
+      if (!mounted() || !context.mounted) return;
+      final identities = items.map(mediaIdentity).toSet();
+      final last = recent;
+      String? retry;
+      if (last != null && last.covers(batch, identities, DateTime.now())) {
+        final previous = readDraft(last.draftId);
+        final config = ref.read(configNotifierProvider);
+        if (previous != null &&
+            config != null &&
+            previous.scope == draftScope(config) &&
+            previous.items
+                .map((i) => i.identity)
+                .toSet()
+                .containsAll(identities)) {
+          retry = previous.id;
+        }
+      }
+      final draft = await collect(
+        context,
+        ref,
+        items,
+        draftId: retry,
+        failed: failed,
+        incoming: true,
+        incomingBatchIds: [batch],
+      );
+      if (draft == null) return;
+      if (retry == null) {
+        recent = RecentShare(draft.id, identities, DateTime.now());
+      }
+      await IncomingShare.acknowledge(batch);
+      if (!mounted() || !context.mounted || draft.inbox || retry != null) {
+        return;
+      }
+      // collect already reports that this draft is queued.
+      if (ref.read(uploadQueueNotifierProvider).containsDraft(draft.id)) return;
+
+      final navigator = Navigator.of(context);
+      var alreadyOpen = false;
+      navigator.popUntil((r) {
+        alreadyOpen = r.settings.name == 'draft/${draft.id}';
+        return true;
+      });
+      if (alreadyOpen) {
+        notice(context, 'Saved to ${draft.label}');
+      } else {
+        unawaited(openDraft(context, ref, draft));
+      }
+    },
   );
+  unawaited(subscription.start());
+  return subscription;
 }
 
 class DraftShelf extends ConsumerWidget {
@@ -384,7 +516,7 @@ class DraftShelf extends ConsumerWidget {
                     ),
                     subtitle: Text(
                       queue.containsDraft(draft.id)
-                          ? 'In upload queue'
+                          ? _queuedLabel(draft, queue)
                           : '${itemCount(draft.kept.length)} · Local draft',
                     ),
                     trailing: const Icon(Icons.chevron_right_rounded),

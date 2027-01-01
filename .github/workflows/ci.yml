@@ -67,8 +67,7 @@ jobs:
 
   # Desktop builds can't run on the dev Mac (no Xcode), so this is where pods,
   # the 10.15 deployment target, -Werror C++ in the Linux plugins and linking
-  # libsecret/GTK get checked. Debug is enough for that; it builds the
-  # committed .g.dart files as they are (the test job regenerates its own).
+  # libsecret/GTK get checked. Test the same packages we ship.
   desktop:
     needs: test
     strategy:
@@ -88,7 +87,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev libsecret-1-dev dpkg-dev
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev libsecret-1-dev dpkg-dev xvfb xauth
 
       - uses: subosito/flutter-action@v2
         with:
@@ -106,8 +105,22 @@ jobs:
       # the gap is visible.
       - run: grep -q FileSelectorPlugin ${{ matrix.registrant }}
       - run: tool/package_desktop.sh ${{ matrix.target }}
-      - if: runner.os == 'Linux'
-        run: sudo apt-get install -y ./build/dist/*.deb
+      - name: Install and launch the packaged Ubuntu app
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ./build/dist/*.deb
+          ffmpeg -version
+          export XDG_DATA_HOME="$RUNNER_TEMP/glickr-qa"
+          xvfb-run -a dbus-run-session -- bash tool/smoke_desktop.sh /usr/bin/glickr "$XDG_DATA_HOME"
+      - name: Verify and launch the packaged Mac app
+        if: runner.os == 'macOS'
+        run: |
+          mount="$RUNNER_TEMP/glickr-mount"
+          hdiutil verify build/dist/*.dmg
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" build/dist/*.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          codesign --verify --deep --strict "$mount/glickr.app"
+          bash tool/smoke_desktop.sh "$mount/glickr.app/Contents/MacOS/glickr" "$HOME/Library/Application Support"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.target }}

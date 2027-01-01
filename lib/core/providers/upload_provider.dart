@@ -48,6 +48,12 @@ class UploadQueueState {
   bool containsDraft(String id) => jobs.any((job) => job.batch.draftId == id);
   bool get isWaiting => waitingReason != null;
 
+  /// At the last step GitHub can already have changed the branch. Never
+  /// unlock the draft for editing while that request or its cleanup runs.
+  bool canCancelBatch(String id) =>
+      !(activeBatchId == id && progress?.committing == true) &&
+      jobs.any((j) => j.batch.id == id && j.batch.landedSha == null);
+
   bool get hasFailures =>
       jobs.any((j) => j.batch.state == UploadBatchState.failed);
 
@@ -98,7 +104,12 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
   /// instead of being told "no" by a call that returns instantly.
   Future<void>? _drain;
 
-  bool _cancelRequested = false;
+  /// The signal belongs to one attempt. Starting a new upload must never
+  /// revive an old encoder, transfer, or late callback.
+  Completer<void>? _activeStop;
+  final _removing = <String>{};
+  bool _anotherPass = false;
+  bool _disposed = false;
 
   /// Bumped whenever the queue is torn down under a running drain (logout,
   /// repository change). A drain compares it against the value it captured and
@@ -121,6 +132,10 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
   UploadQueueState build() {
     _wireTriggers();
     ref.onDispose(() {
+      _disposed = true;
+      _generation++;
+      final active = _activeStop;
+      if (active != null && !active.isCompleted) active.complete();
       _connectivity?.cancel();
       _lifecycle?.dispose();
       _resumeTimer?.cancel();
@@ -139,7 +154,9 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
     if (jobs.isNotEmpty) {
       // Auto-resume rather than prompting. A "Resume upload?" dialog on launch
       // is friction the user did not ask for and cannot usefully answer.
-      Future.microtask(process);
+      Future.microtask(() {
+        if (!_disposed) unawaited(process());
+      });
     }
     return UploadQueueState(jobs: jobs);
   }
@@ -173,12 +190,12 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
 
   /// Add a batch and start draining.
   Future<void> enqueueJob(UploadJob job) async {
-    _cancelRequested = false;
     state = state.copyWith(
-      jobs: [...state.jobs, job],
+      jobs: [...state.jobs.where((j) => j.batch.id != job.batch.id), job],
       clearCompleted: true,
       clearWaiting: true,
     );
+    if (_drain != null) _anotherPass = true;
     unawaited(process());
   }
 
@@ -190,16 +207,29 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
   Future<void> process({bool manual = false}) {
     final running = _drain;
     if (running != null) return running;
-    final drain = _drainQueue(manual: manual).whenComplete(() => _drain = null);
-    _drain = drain;
-    return drain;
+    final drain = Completer<void>();
+    _drain = drain.future;
+    unawaited(() async {
+      try {
+        do {
+          _anotherPass = false;
+          await _drainQueue(manual: manual);
+          manual = false;
+        } while (_anotherPass && !_disposed);
+        drain.complete();
+      } catch (error, stack) {
+        drain.completeError(error, stack);
+      } finally {
+        _drain = null;
+      }
+    }());
+    return drain.future;
   }
 
   Future<void> _drainQueue({required bool manual}) async {
     final config = ref.read(configNotifierProvider);
     if (config == null) return;
 
-    _cancelRequested = false;
     final generation = _generation;
     // Compression pins the CPU and the screen going off mid-transcode can have
     // the OS reclaim the hardware encoder session.
@@ -218,7 +248,7 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
       final attempted = <String>{};
 
       while (true) {
-        if (_cancelRequested || generation != _generation) break;
+        if (generation != _generation) break;
         _reload();
 
         final next =
@@ -227,6 +257,7 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
                 .where(
                   (b) =>
                       !attempted.contains(b.id) &&
+                      !_removing.contains(b.id) &&
                       b.state != UploadBatchState.done &&
                       // An auto drain leaves failed batches alone; only an
                       // explicit retry (manual) picks them back up.
@@ -239,7 +270,14 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
         // Enforced per drain rather than at enqueue time: the user can queue
         // on Wi-Fi and walk out of range, and this is the point where the
         // bytes would actually be spent.
-        if (next.landedSha == null && await _blockedByWifiOnly(config)) {
+        final blocked =
+            next.landedSha == null && await _blockedByWifiOnly(config);
+        if (generation != _generation) return;
+        if (_removing.contains(next.id) ||
+            !state.jobs.any((j) => j.batch.id == next.id)) {
+          continue;
+        }
+        if (blocked) {
           state = state.copyWith(
             waitingReason: 'Waiting for Wi-Fi',
             clearActive: true,
@@ -249,25 +287,40 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
           return;
         }
 
+        final stop = _activeStop = Completer<void>();
+        bool cancelled() => stop.isCompleted || generation != _generation;
+
         state = state.copyWith(
           activeBatchId: next.id,
           clearWaiting: true,
           clearCompleted: true,
         );
 
-        final outcome = await ref
-            .read(uploadServiceProvider)
-            .run(
-              next,
-              config: config,
-              isCancelled: () => _cancelRequested,
-              onProgress: _onProgress,
-            );
-
-        // The queue was torn down while this batch ran (logout, repo change).
-        // Its result describes a repository that is no longer configured, so
-        // applying it would resurrect state the user asked to be rid of.
+        // Never leave the next upload behind a stalled platform Future.
+        // The abandoned task checks its own immutable stop flag after awaits.
+        final outcome = await Future.any<UploadOutcome>([
+          ref
+              .read(uploadServiceProvider)
+              .run(
+                next,
+                config: config,
+                isCancelled: cancelled,
+                onProgress: (progress) {
+                  if (!cancelled() && state.activeBatchId == next.id) {
+                    _onProgress(progress);
+                  }
+                },
+              ),
+          stop.future.then<UploadOutcome>(
+            (_) => const UploadDeferred('Cancelled'),
+          ),
+        ]);
+        _activeStop = null;
         if (generation != _generation) return;
+        if (stop.isCompleted) {
+          state = state.copyWith(clearActive: true, clearWaiting: true);
+          continue;
+        }
 
         switch (outcome) {
           case UploadCommitted(
@@ -289,6 +342,7 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
                     repoBytes: ref.read(syncStateNotifierProvider).repoBytes,
                   ),
                 );
+            if (generation != _generation) return;
             state = state.copyWith(
               completedFolder: next.albumFolder,
               completedCount: itemCount,
@@ -298,18 +352,6 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
             unawaited(ref.read(albumsNotifierProvider.notifier).refresh());
 
           case UploadDeferred(:final reason, :final retryAfter):
-            // A cancel surfaces as a deferral because `run` only samples
-            // `isCancelled` at its item boundaries, so it reports back long
-            // after `cancelAll` has emptied the queue. Parking that in the
-            // waiting state would leave the tray promising that uploads
-            // "resume automatically" over a queue that no longer exists and
-            // that nothing will ever come back to clear.
-            if (_cancelRequested) {
-              _resumeTimer?.cancel();
-              state = state.copyWith(clearActive: true, clearWaiting: true);
-              _reload();
-              return;
-            }
             state = state.copyWith(
               waitingReason: reason,
               retryAfter: retryAfter,
@@ -326,7 +368,8 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
         _reload();
       }
     } finally {
-      state = state.copyWith(clearActive: true);
+      _activeStop = null;
+      if (generation == _generation) state = state.copyWith(clearActive: true);
       await _setWakelock(false);
     }
   }
@@ -344,6 +387,9 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
             0.02) {
       return;
     }
+    if (previous?.currentLabel != progress.currentLabel) {
+      _reload();
+    }
     state = state.copyWith(progress: progress);
   }
 
@@ -355,41 +401,75 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
     _resumeTimer = Timer(wait + const Duration(seconds: 2), process);
   }
 
-  /// Stop the run in progress. Already-committed batches are untouched: the
-  /// album genuinely changed, and claiming a rollback the app is not doing
-  /// would be a lie.
-  Future<void> cancelAll() async {
-    _cancelRequested = true;
-    _resumeTimer?.cancel();
-    await ref.read(mediaPipelineServiceProvider).cancelVideo();
-    for (final job in state.jobs) {
-      await ref.read(uploadQueueServiceProvider).removeBatch(job.batch.id);
+  void _stopActive() {
+    final id = state.activeBatchId;
+    final stop = _activeStop;
+    if (stop == null || stop.isCompleted || id == null) return;
+    stop.complete();
+    // These are best effort. The platform channel can be the very thing
+    // that's stuck, so it must not hold the draft hostage.
+    if (state.progress?.itemId != null) {
+      ref.read(uploadServiceProvider).cancelTransfer(id);
     }
-    _reload();
-    state = state.copyWith(clearActive: true, clearWaiting: true);
+    unawaited(
+      ref
+          .read(mediaPipelineServiceProvider)
+          .cancelVideo()
+          .catchError((Object _) {}),
+    );
   }
 
+  Future<void> cancelAll() => _remove(
+    state.jobs.map((j) => j.batch.id).where(state.canCancelBatch).toSet(),
+  );
+
   Future<void> cancelBatch(String batchId) async {
-    final wasActive = state.activeBatchId == batchId;
-    if (wasActive) {
-      _cancelRequested = true;
-      await ref.read(mediaPipelineServiceProvider).cancelVideo();
-    }
-    await ref.read(uploadQueueServiceProvider).removeBatch(batchId);
-    _reload();
-    // The waiting state describes a batch, not the queue: keeping it after the
-    // batch it belonged to is gone leaves the tray parked on a reason that can
-    // never resolve. Cancelling the last batch outright clears it too.
-    if (wasActive || !state.hasWork) {
-      _resumeTimer?.cancel();
-      state = state.copyWith(clearActive: true, clearWaiting: true);
+    if (state.canCancelBatch(batchId)) await _remove({batchId});
+  }
+
+  Future<void> _remove(Set<String> ids) async {
+    ids.removeAll(_removing);
+    if (ids.isEmpty) return;
+    _removing.addAll(ids);
+    _resumeTimer?.cancel();
+    final generation = _generation;
+    final queue = ref.read(uploadQueueServiceProvider);
+    final stop = ids.contains(state.activeBatchId);
+    if (stop) _stopActive();
+    try {
+      for (final id in ids) {
+        // This only removes queue records and their private staging folder.
+        // The draft, original selection and shared media remain untouched.
+        await queue.removeBatch(id);
+      }
+    } finally {
+      _removing.removeAll(ids);
+      if (generation == _generation) {
+        _reload();
+        state = state.copyWith(
+          clearActive: ids.contains(state.activeBatchId),
+          clearWaiting: true,
+        );
+        if (!state.isBusy && state.hasWork) {
+          if (_drain != null) _anotherPass = true;
+          unawaited(process());
+        }
+      }
     }
   }
 
   /// Retry everything, including batches that exhausted their attempts.
   Future<void> retryAll() async {
+    final generation = _generation;
+    _resumeTimer?.cancel();
     for (final job in state.jobs) {
-      if (job.batch.state != UploadBatchState.failed) continue;
+      if (generation != _generation) return;
+      if (job.batch.state != UploadBatchState.failed ||
+          state.activeBatchId == job.batch.id ||
+          _removing.contains(job.batch.id) ||
+          !state.jobs.any((j) => j.batch.id == job.batch.id)) {
+        continue;
+      }
       await ref
           .read(uploadQueueServiceProvider)
           .putBatch(
@@ -400,8 +480,11 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
             ),
           );
     }
+    if (generation != _generation) return;
     _reload();
-    await process(manual: true);
+    state = state.copyWith(clearWaiting: true);
+    if (_drain != null) _anotherPass = true;
+    await process();
   }
 
   void dismissCompleted() {
@@ -412,7 +495,8 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
   /// carries its own bytes and its own target folder, and would otherwise
   /// flush into whatever repo is configured next.
   Future<void> clear() async {
-    _cancelRequested = true;
+    _stopActive();
+    _anotherPass = false;
     _generation++;
     _resumeTimer?.cancel();
     await ref.read(uploadQueueServiceProvider).clear();
@@ -432,7 +516,9 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
 
     List<ConnectivityResult> transports;
     try {
-      transports = await connectivityProbe();
+      transports = await connectivityProbe().timeout(
+        const Duration(seconds: 5),
+      );
     } catch (_) {
       return false;
     }
@@ -453,7 +539,9 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
 
   Future<void> _setWakelock(bool enable) async {
     try {
-      await WakelockPlus.toggle(enable: enable);
+      await WakelockPlus.toggle(
+        enable: enable,
+      ).timeout(const Duration(seconds: 2));
     } catch (_) {
       // Keeping the screen on is a nicety, never a requirement.
     }

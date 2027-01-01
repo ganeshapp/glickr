@@ -87,6 +87,9 @@ void main() {
     await tester.pumpWidget(sheet(queue));
     expect(find.text('Sunset'), findsOneWidget);
     expect(find.text('Video'), findsOneWidget);
+    expect(find.text('0 of 2'), findsNothing);
+    await tester.tap(find.text('Stop and edit draft'));
+    expect(queue.cancelled, 'batch');
     expect(find.textContaining('stage-'), findsNothing);
   });
 }

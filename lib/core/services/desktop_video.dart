@@ -125,9 +125,12 @@ class DesktopVideoEncoder {
             '-progress', 'pipe:1', '-nostats', output,
           ],
     );
-    _active = process;
     // Cancellation can arrive while the OS is starting the process.
-    if (isCancelled()) cancel();
+    if (isCancelled()) {
+      process.kill(ProcessSignal.sigkill);
+    } else {
+      _active = process;
+    }
     try {
       final percent = RegExp(r'(\d+(?:\.\d+)?)%');
       Future<void> drain(Stream<List<int>> stream) async {
@@ -159,7 +162,7 @@ class DesktopVideoEncoder {
       }
       onProgress?.call(1);
     } finally {
-      _active = null;
+      if (identical(_active, process)) _active = null;
     }
   }
 }

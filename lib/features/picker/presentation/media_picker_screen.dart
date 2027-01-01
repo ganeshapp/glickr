@@ -9,6 +9,7 @@ import '../../../core/platform.dart';
 import '../../../core/providers/config_provider.dart';
 import '../../../core/providers/gallery_provider.dart';
 import '../../../core/providers/services_provider.dart';
+import '../../../core/providers/upload_provider.dart';
 import '../../../core/services/desktop_media.dart';
 import '../../../core/services/media_pipeline_service.dart';
 import '../../../core/theme/app_theme.dart';
@@ -262,7 +263,9 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
       );
       if (!mounted || result == null) return;
       final navigator = Navigator.of(context);
-      if (widget.draftId != null || result.inbox) {
+      if (widget.draftId != null ||
+          result.inbox ||
+          ref.read(uploadQueueNotifierProvider).containsDraft(result.id)) {
         navigator.pop();
       } else {
         navigator.pushReplacement<void, void>(

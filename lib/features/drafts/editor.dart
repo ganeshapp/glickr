@@ -180,10 +180,16 @@ class _DraftEditorState extends ConsumerState<DraftEditor> {
     if (!mounted || target == null) return;
     setState(() => busy = true);
     try {
-      await moveFromInbox(draft, target, ids);
+      final batch = queuedBatch(ref, target.id);
+      await moveFromInbox(draft, target, ids, afterBatch: batch);
       if (!mounted) return;
       selected.clear();
       undo.clear();
+      if (batch != null) {
+        notice(context, queueNotice(target));
+        if (draft.items.isEmpty) Navigator.pop(context);
+        return;
+      }
       if (draft.items.isEmpty) {
         Navigator.pushReplacement<void, void>(
           context,
