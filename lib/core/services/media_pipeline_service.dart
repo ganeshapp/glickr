@@ -556,3 +556,36 @@ String repoPathFor(String folder, String fileName) {
 
 /// Convenience re-export so callers do not need both imports for one check.
 bool isRenderable(String name) => isRenderableName(name);
+
+/// Projected upload size for [assets] at [preset].
+///
+/// Top-level and shared with the picker on purpose: the grid's "about 17 MB at
+/// Medium" caption and this sheet's numbers describe the same batch one tap
+/// apart, and two estimates that disagree by a megabyte read as a bug in both.
+int projectedBatchBytes(
+  MediaPipelineService media,
+  List<AssetEntity> assets,
+  QualityPreset preset,
+) {
+  var total = 0;
+  for (final asset in assets) {
+    total += projectedAssetBytes(media, asset, preset);
+  }
+  return total;
+}
+
+/// Projected output size of one asset, used for the per-file ceiling check.
+int projectedAssetBytes(
+  MediaPipelineService media,
+  AssetEntity asset,
+  QualityPreset preset,
+) {
+  if (asset.type == AssetType.video) {
+    return media.projectedVideoBytes(asset.videoDuration, preset);
+  }
+  return media.projectedPhotoBytes(
+    width: asset.orientatedWidth,
+    height: asset.orientatedHeight,
+    preset: preset,
+  );
+}

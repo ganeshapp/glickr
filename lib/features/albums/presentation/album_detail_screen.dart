@@ -8,6 +8,7 @@ import '../../../core/platform.dart';
 import '../../../core/providers/album_actions_provider.dart';
 import '../../../core/providers/config_provider.dart';
 import '../../../core/providers/pending_captions_provider.dart';
+import '../../../core/services/draft_store.dart';
 import '../../../core/services/media_pipeline_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/album_conventions.dart';
@@ -16,6 +17,7 @@ import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/desktop_media_drop_target.dart';
 import '../../../core/widgets/deployment_banner.dart';
 import '../../../core/widgets/remote_media.dart';
+import '../../drafts/library.dart';
 import '../../picker/presentation/media_picker_screen.dart';
 import '../../viewer/presentation/photo_viewer_screen.dart';
 import '../widgets/description_dialog.dart';
@@ -33,10 +35,6 @@ enum _SelectionMenu { selectAll, clear }
 /// instance it was pushed with would keep rendering photos that are no longer
 /// there.
 ///
-/// There is deliberately no reorder affordance. The website sorts by filename,
-/// so display order IS filename order, and a drag would mean renaming every
-/// file after the drop point - N commits and N changed public URLs to move one
-/// photo left.
 class AlbumDetailScreen extends ConsumerStatefulWidget {
   final String folder;
 
@@ -223,8 +221,6 @@ class _AlbumDetailScreenState extends ConsumerState<AlbumDetailScreen> {
   }
 
   Future<void> _setCover(Album album, MediaItem item) async {
-    // The commit swaps two filenames and their committed captions with them;
-    // staged edits are swapped to match inside the action.
     final result = await ref
         .read(albumActionsProvider.notifier)
         .setCover(album, item);
@@ -476,7 +472,7 @@ class _AlbumDetailScreenState extends ConsumerState<AlbumDetailScreen> {
             child: FloatingActionButton.extended(
               onPressed: () => _addPhotos(album),
               icon: const Icon(Icons.add_photo_alternate_outlined),
-              label: Text(isDesktop ? 'Add media' : 'Add photos'),
+              label: const Text('Add media'),
             ),
           ),
         ),
@@ -616,6 +612,16 @@ class _AlbumDetailScreenState extends ConsumerState<AlbumDetailScreen> {
           iconTheme: iconTheme,
           actionsIconTheme: iconTheme,
           actions: [
+            IconButton(
+              tooltip: 'Edit album',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: () {
+                final config = ref.read(configNotifierProvider);
+                if (config != null) {
+                  openDraft(context, ref, destination(config, album: album));
+                }
+              },
+            ),
             PopupMenuButton<_AlbumMenu>(
               tooltip: 'Album options',
               onSelected: (value) {

@@ -1,10 +1,14 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+Future<Duration> movieDuration(File file) async =>
+    (await movieHeader(file)).duration;
+
 /// Read only the movie header, even if it follows gigabytes of media data.
 /// Some QuickTime clips have no ftyp box. Unknown durations can still be
 /// transcoded and the upload queue always checks the actual output size.
-Future<Duration> movieDuration(File file) async {
+Future<({Duration duration, int? created})> movieHeader(File file) async {
+  const unknown = (duration: Duration.zero, created: null);
   try {
     final raf = await file.open();
     try {
@@ -12,29 +16,43 @@ Future<Duration> movieDuration(File file) async {
       final moov = top.firstWhere((b) => b.type == 'moov');
       final children = await _boxes(raf, moov.body, moov.end);
       final mvhd = children.firstWhere((b) => b.type == 'mvhd');
-      if (mvhd.end - mvhd.body < 20) return Duration.zero;
+      if (mvhd.end - mvhd.body < 20) return unknown;
       await raf.setPosition(mvhd.body);
       final data = ByteData.sublistView(await raf.read(32));
-      if (data.lengthInBytes < 20) return Duration.zero;
+      if (data.lengthInBytes < 20) return unknown;
       final version = data.getUint8(0);
       if (version > 1 ||
           (version == 1 &&
               (mvhd.end - mvhd.body < 32 || data.lengthInBytes < 32))) {
-        return Duration.zero;
+        return unknown;
       }
+      // ISO BMFF creation time counts seconds since 1904-01-01 UTC.
+      // Ignore unset, all-ones and out-of-range values for local sorting.
+      final raw = version == 1 ? data.getUint64(4) : data.getUint32(4);
+      const unixEpoch = 2082844800;
+      const year10000 = unixEpoch + 253402300800;
+      final created =
+          raw > unixEpoch &&
+                  raw < year10000 &&
+                  !(version == 0 && raw == 0xffffffff)
+              ? raw - unixEpoch
+              : null;
       final scale = data.getUint32(version == 1 ? 20 : 12);
       final ticks = version == 1 ? data.getUint64(24) : data.getUint32(16);
       if (scale == 0 || ticks <= 0 || (version == 0 && ticks == 0xffffffff)) {
-        return Duration.zero;
+        return (duration: Duration.zero, created: created);
       }
-      return Duration(milliseconds: (ticks / scale * 1000).round());
+      return (
+        duration: Duration(milliseconds: (ticks / scale * 1000).round()),
+        created: created,
+      );
     } finally {
       await raf.close();
     }
   } on Exception {
-    return Duration.zero;
+    return unknown;
   } on StateError {
-    return Duration.zero; // Missing moov or mvhd.
+    return unknown; // Missing moov or mvhd.
   }
 }
 

@@ -50,8 +50,7 @@ class Album extends HiveObject {
   @HiveField(6)
   String? captionsJsonRaw;
 
-  /// Mirror of `album.json`'s monotonic `next`. Never lowered by a deletion,
-  /// which is what makes filename reuse impossible.
+  /// Preserve the numbering high-water mark for older queued uploads.
   @HiveField(7)
   int? nextNumberRaw;
 
@@ -85,10 +84,8 @@ class Album extends HiveObject {
 
   /// The one-line summary from `album.json`. Read from the cached sidecar
   /// rather than stored, so the two can never disagree.
-  late final String summary = AlbumCaptions.parse(
-    folder,
-    captionsJsonRaw,
-  ).summary;
+  late final _metadata = AlbumCaptions.parse(folder, captionsJsonRaw);
+  String get summary => _metadata.summary;
 
   /// The title the website shows. Derived, never stored, so it can never drift
   /// from the folder name.
@@ -97,33 +94,20 @@ class Album extends HiveObject {
   /// The URL path segment on the site, e.g. `cycling-trip`.
   String get slug => jekyllSlugify(folder);
 
-  /// The album's cover: its first image in display order.
-  ///
-  /// Derived, not stored, and not a separate file - see [coverNameOf].
+  /// A selected cover takes precedence over the first photo in display order.
   MediaItem? get cover {
-    final name = coverNameOf(items.map((i) => i.name));
+    final name = _metadata.coverFor(items.map((i) => i.name));
     return name == null ? null : itemNamed(name);
   }
 
-  /// True when [item] is the one being used as this album's cover.
   bool isCover(MediaItem item) => cover?.name == item.name;
 
-  /// Items in the order the website renders them: sorted by filename with the
-  /// cover excluded (falling back to everything when that would empty the
-  /// grid, exactly as the site does).
-  List<MediaItem> get gallery {
-    final byName = {for (final i in items) i.name: i};
-    return galleryOrder(byName.keys).map((n) => byName[n]!).toList();
-  }
+  /// The cover is also a normal gallery item, at its chosen position.
+  List<MediaItem> get gallery => allInDisplayOrder;
 
-  /// Items in display order INCLUDING the cover.
-  ///
-  /// The album screen shows the cover - hiding it would read as data loss
-  /// ("where did my photo go?"), and it is the only way "Set as cover" is
-  /// self-explanatory. It carries a Cover chip instead.
   List<MediaItem> get allInDisplayOrder {
-    final byName = {for (final i in items) i.name: i};
-    return sortForDisplay(byName.keys).map((n) => byName[n]!).toList();
+    final byName = {for (final item in items) item.name: item};
+    return _metadata.displayOrder(byName.keys).map((n) => byName[n]!).toList();
   }
 
   int get photoCount => gallery.where((i) => i.isImage).length;

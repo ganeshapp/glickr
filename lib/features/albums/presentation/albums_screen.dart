@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/models/album.dart';
-import '../../../core/models/app_config.dart';
+import '../../drafts/library.dart';
 import '../../../core/platform.dart';
 import '../../../core/providers/album_actions_provider.dart';
 import '../../../core/providers/albums_provider.dart';
@@ -13,7 +13,6 @@ import '../../../core/services/media_pipeline_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/album_conventions.dart';
 import '../../../core/utils/external_url.dart';
-import '../../../core/utils/relative_time.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/deployment_banner.dart';
 import '../../../core/widgets/desktop_media_drop_target.dart';
@@ -45,6 +44,14 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
   String _query = '';
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) listenForShares(ref, () => mounted);
+    });
+  }
+
+  @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
@@ -60,12 +67,11 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
     // anything else that needs "the albums as shown" cannot disagree.
     final albums = ref.watch(visibleAlbumsProvider(_query));
     final loaded = state is AlbumsLoaded ? state : null;
-    final blocked = loaded?.isOverRepoLimit ?? false;
+    final config = ref.watch(configNotifierProvider);
 
     final status = _statusArea(loaded);
 
     return DesktopMediaDropTarget(
-      enabled: !blocked,
       onMedia: (assets) async {
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
@@ -91,27 +97,19 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
               _appBar(),
               const SliverToBoxAdapter(child: DeploymentBanner()),
               if (status != null) SliverToBoxAdapter(child: status),
+              if (_query.isEmpty && config != null)
+                SliverToBoxAdapter(
+                  child: DraftShelf(config: config, albums: state.albums),
+                ),
               _content(state, albums),
             ],
           ),
         ),
         floatingActionButton: FloatingActionButton.extended(
-          // Straight into the picker rather than a "new album" dialog: an empty
-          // album is a dead end, because the website skips folders with no
-          // media. Naming happens inside the upload flow instead.
-          onPressed: blocked ? null : _openPicker,
-          backgroundColor: blocked ? scheme.surfaceContainerHighest : null,
-          foregroundColor: blocked ? scheme.onSurfaceVariant : null,
-          tooltip:
-              blocked
-                  ? 'Uploads are paused - current files exceed the safety budget of '
-                      '${formatBytes(MediaPipelineService.repoBlockBytes, decimals: 0)}. '
-                      'Delete some items to reduce the next deployment size.'
-                  : isDesktop
-                  ? 'Add photos and videos'
-                  : 'Add photos',
+          onPressed: _openPicker,
+          tooltip: 'Add photos and videos',
           icon: const Icon(Icons.add_photo_alternate_rounded),
-          label: Text(isDesktop ? 'Add media' : 'Add photos'),
+          label: const Text('Add media'),
         ),
       ),
     );
@@ -134,8 +132,6 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
     return SliverAppBar(
       pinned: true,
       floating: true,
-      // Taller than the 56 default because the title is two lines: the repo
-      // name, and under it the owner/repo it actually resolves to.
       toolbarHeight: 64,
       backgroundColor: scheme.surface,
       leading: IconButton(
@@ -156,7 +152,7 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
           ),
         ),
       ),
-      title: _searching ? _searchField() : _repoTitle(config),
+      title: _searching ? _searchField() : const Text('Glickr'),
       actions: [
         // A mouse has no pull-to-refresh.
         if (isDesktop && !_searching)
@@ -216,30 +212,6 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
           Text(label),
         ],
       ),
-    );
-  }
-
-  Widget _repoTitle(AppConfig? config) {
-    if (config == null) return const Text('glickr');
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.center,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          // The same folder-to-title transform the site applies to album
-          // folders, so `photo-albums` reads as "Photo Albums" here too.
-          albumTitle(config.repoName),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        Text(
-          config.repoSlug,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: AppTheme.mono(context, size: 11),
-        ),
-      ],
     );
   }
 
@@ -347,26 +319,9 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
       );
     }
 
-    final parts = <String>[
-      if (loaded.lastSynced != null)
-        'Last synced ${relativeTime(loaded.lastSynced)}',
-      if (loaded.syncTotal != null)
-        'Syncing ${loaded.syncDone ?? 0} of ${loaded.syncTotal}',
-    ];
-    if (parts.isEmpty) return null;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-      child: Text(
-        parts.join('  -  '),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: AppTheme.mono(context, size: 11),
-      ),
-    );
+    if (loaded.syncTotal == null) return null;
+    return const LinearProgressIndicator(minHeight: 2);
   }
-
-  // ----------------------------------------------------------------- content
 
   static const SliverGridDelegate _gridDelegate =
       SliverGridDelegateWithMaxCrossAxisExtent(

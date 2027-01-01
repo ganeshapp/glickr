@@ -28,20 +28,11 @@ const String kCaptionsFile = 'album.json';
 /// The album summary is a one-liner for the listing card, not a paragraph.
 const int kSummaryMaxLength = 120;
 
-/// Zero-pad width for filenames glickr creates.
-///
-/// Four, not the three the concept notes sketched. The site sorts filenames
-/// with a plain byte comparison, and `"1000.jpg" < "999.jpg"` in that order -
-/// so at three digits the 1000th photo silently jumps to the front of the
-/// album and every one after it lands in the wrong place. That is a
-/// correctness cliff, not a capacity limit, and four digits removes it for
-/// free: there are no numbered files in the repo yet, so the migration cost
-/// today is zero.
+/// Legacy jobs already in the queue use zero-padded sequence numbers.
+/// Current uploads derive their names from the prepared media bytes.
 const int kDefaultPadWidth = 4;
 
-/// Reader-side bound. Hand-created and legacy files may use any width, so
-/// parsing accepts 1-6 digits even though writing always uses
-/// [kDefaultPadWidth].
+/// Legacy files can use a range of widths.
 const int kMaxParsedDigits = 6;
 
 /// Lowercase extension of [name] including the dot, or '' when it has none.
@@ -65,20 +56,8 @@ bool isVideoName(String name) => kVideoExtensions.contains(extensionOf(name));
 /// True when [name] is media the site will render.
 bool isRenderableName(String name) => isImageName(name) || isVideoName(name);
 
-/// The album's cover: the FIRST image in display order, or null when the album
-/// has no images at all.
-///
-/// There is no separate cover file. There used to be - a dedicated `0.jpg` -
-/// and it meant the cover was stored twice, once as `0.jpg` and once numbered,
-/// so a 23-photo album published 24 files with the cover appearing in its own
-/// album twice and a caption attaching to only one of the two copies.
-///
-/// Since files sort by name, "first image" is the same rule with none of that.
-/// It is also backwards compatible: an older album that still contains a
-/// `0.jpg` sorts it first anyway, so it stays the cover.
-///
-/// Images only - a video cannot be a cover, because the site needs something
-/// it can put in an `<img>`.
+/// Fallback cover for a legacy album with no explicit order or cover.
+/// A video cannot be used as the cover image.
 String? coverNameOf(Iterable<String> names) {
   for (final name in sortForDisplay(names)) {
     if (isImageName(name)) return name;
@@ -202,24 +181,14 @@ int padWidthFor(Iterable<String> existingNames) {
   return width == 0 ? kDefaultPadWidth : width;
 }
 
-/// Orders media the way the site does: one lexicographic sort over the union
-/// of images and videos.
-///
-/// `albums.rb` re-sorts `(images + videos)` together rather than keeping them
-/// in separate groups, which is why glickr allocates photos and videos from a
-/// single number space - segregated counters would produce both `0007.jpg`
-/// and `0007.mp4`.
+/// Filename order for legacy albums and media missing from a saved order.
+/// An explicit display order in album.json takes precedence.
 List<String> sortForDisplay(Iterable<String> names) {
   final sorted = names.where(isRenderableName).toList()..sort();
   return sorted;
 }
 
-/// The album's items in display order, cover included.
-///
-/// Nothing is excluded. The cover is not a separate file - it is just the
-/// first image in this same list - so leaving it out would make a photo the
-/// user uploaded vanish from the album it is the cover of, which reads as
-/// data loss. The user still has to be able to see, caption and delete it.
+/// Legacy display order, including the cover as a normal gallery photo.
 List<String> galleryOrder(Iterable<String> names) => sortForDisplay(names);
 
 /// True when [path] is a file the site will render as part of an album.

@@ -288,13 +288,14 @@ class AlbumRepository {
     AlbumCaptions captions,
   ) {
     final byName = captions.captionsByName;
-    return media
-        .map(
-          (item) => byName.containsKey(item.name)
-              ? item.copyWith(caption: byName[item.name])
-              : item,
-        )
-        .toList();
+    final files = {for (final item in media) item.name: item};
+    return [
+      for (final name in captions.displayOrder(files.keys))
+        if (byName.containsKey(name))
+          files[name]!.copyWith(caption: byName[name])
+        else
+          files[name]!,
+    ];
   }
 }
 

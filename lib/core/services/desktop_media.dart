@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 import 'package:flutter/widgets.dart';
@@ -15,7 +16,13 @@ import 'mp4_metadata.dart';
 
 // Both entry points use the same extension list. HEIC needs macOS's sips.
 const _videoExtensions = {'.mp4', '.mov', '.m4v'};
-Set<String> get _mediaExtensions => {
+bool _isMovie(String path) {
+  final ext = p.extension(path).toLowerCase();
+  return _videoExtensions.contains(ext) ||
+      (!isDesktop && const {'.webm', '.mkv', '.3gp', '.3g2'}.contains(ext));
+}
+
+Set<String> get mediaExtensions => {
   '.jpg',
   '.jpeg',
   '.png',
@@ -34,27 +41,102 @@ bool _isHeic(String path) {
 
 /// Desktop queue entries persist only the path, so infer the type again
 /// when staging a resumed upload. Never pass a file id to photo_manager.
-AssetEntity fileAsset(String path, {int duration = 0}) => AssetEntity(
-  id: path,
-  typeInt:
-      _videoExtensions.contains(p.extension(path).toLowerCase())
-          ? AssetType.video.index
-          : AssetType.image.index,
-  width: 0,
-  height: 0,
-  duration: duration,
-);
+AssetEntity fileAsset(String path, {int duration = 0, int? createDateSecond}) =>
+    AssetEntity(
+      id: path,
+      typeInt: _isMovie(path) ? AssetType.video.index : AssetType.image.index,
+      width: 0,
+      height: 0,
+      duration: duration,
+      createDateSecond: createDateSecond,
+    );
 
 Future<AssetEntity> readFileAsset(String path) async {
-  if (!_videoExtensions.contains(p.extension(path).toLowerCase())) {
-    return fileAsset(path);
+  final file = File(path);
+  int? date;
+  var duration = 0;
+  if (_isMovie(path)) {
+    final header = await movieHeader(file);
+    duration = (header.duration.inMilliseconds / 1000).ceil();
+    date = header.created;
+  } else if (const {
+    '.jpg',
+    '.jpeg',
+  }.contains(p.extension(path).toLowerCase())) {
+    date = await _jpegCaptureTime(file);
   }
-  final duration = await movieDuration(File(path));
-  return fileAsset(path, duration: (duration.inMilliseconds / 1000).ceil());
+  // An Android share is a fresh copy: its modification date would just
+  // record when the user shared it. Only use this fallback on desktop.
+  if (date == null && isDesktop) {
+    final stat = await file.stat();
+    if (stat.type == FileSystemEntityType.file) {
+      final seconds = stat.modified.millisecondsSinceEpoch ~/ 1000;
+      if (seconds > 0) date = seconds;
+    }
+  }
+  return fileAsset(path, duration: duration, createDateSecond: date);
+}
+
+Future<int?> _jpegCaptureTime(File file) async {
+  try {
+    final source = await file.open();
+    try {
+      // APP1 fits in 64 KiB. Allow room for preceding segments, without
+      // reading a whole camera original or decoding its pixels.
+      final exif = img.decodeJpgExif(await source.read(128 * 1024));
+      if (exif == null) return null;
+      final tags = exif.exifIfd;
+      for (final kind in ['Original', 'Digitized']) {
+        final timestamp = tags['DateTime$kind']?.toString();
+        if (timestamp == null) continue;
+        final seconds = _exifSeconds(
+          timestamp,
+          tags['OffsetTime$kind']?.toString(),
+        );
+        if (seconds != null) return seconds;
+      }
+    } finally {
+      await source.close();
+    }
+  } catch (_) {
+    // Broken or missing EXIF must not prevent selecting the photo.
+  }
+  return null;
+}
+
+int? _exifSeconds(String value, String? offset) {
+  final parts = RegExp(
+    r'^(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)$',
+  ).firstMatch(value.trim());
+  if (parts == null) return null;
+  final [year, month, day, hour, minute, second] = [
+    for (var i = 1; i <= 6; i++) int.parse(parts[i]!),
+  ];
+  final utc = DateTime.utc(year, month, day, hour, minute, second);
+  // DateTime normalizes invalid dates such as 31 February.
+  if (month != utc.month ||
+      day != utc.day ||
+      hour != utc.hour ||
+      minute != utc.minute ||
+      second != utc.second) {
+    return null;
+  }
+  final zone = RegExp(
+    r'^([+-])(0\d|1[0-4]):([0-5]\d)$',
+  ).firstMatch(offset?.trim() ?? '');
+  final DateTime time;
+  if (zone == null) {
+    time = DateTime(year, month, day, hour, minute, second);
+  } else {
+    final minutes = 60 * int.parse(zone[2]!) + int.parse(zone[3]!);
+    time = utc.subtract(Duration(minutes: zone[1] == '-' ? -minutes : minutes));
+  }
+  final seconds = time.millisecondsSinceEpoch ~/ 1000;
+  return seconds > 0 ? seconds : null;
 }
 
 ImageProvider assetThumbnail(AssetEntity asset, int size) {
-  if (isDesktop) {
+  if (isDesktop || p.isAbsolute(asset.id)) {
     if (asset.type == AssetType.video) return DesktopVideoPoster(asset.id);
     return ResizeImage(FileImage(File(asset.id)), width: size);
   }
@@ -66,7 +148,30 @@ ImageProvider assetThumbnail(AssetEntity asset, int size) {
 }
 
 Future<File?> assetSourceFile(AssetEntity asset) async =>
-    isDesktop ? File(asset.id) : await asset.originFile;
+    isDesktop || p.isAbsolute(asset.id)
+        ? File(asset.id)
+        : await asset.originFile;
+
+/// Desktop originals and Android shares are files. Android gallery IDs are
+/// MediaStore references. Decode only the header to size a shared photograph.
+Future<AssetEntity?> resolveMediaAsset(String id) async {
+  if (!isDesktop && !p.isAbsolute(id)) return AssetEntity.fromId(id);
+  final file = File(id);
+  if (!await file.exists()) return null;
+  final asset = await readFileAsset(id);
+  if (isDesktop || asset.type == AssetType.video) return asset;
+  final buffer = await ui.ImmutableBuffer.fromFilePath(id);
+  try {
+    final descriptor = await ui.ImageDescriptor.encoded(buffer);
+    try {
+      return asset.copyWith(width: descriptor.width, height: descriptor.height);
+    } finally {
+      descriptor.dispose();
+    }
+  } finally {
+    buffer.dispose();
+  }
+}
 
 /// Accept regular media files in drop order, once each.
 Future<List<AssetEntity>> droppedMediaAssets(Iterable<String> paths) async {
@@ -75,7 +180,7 @@ Future<List<AssetEntity>> droppedMediaAssets(Iterable<String> paths) async {
   for (final path in paths) {
     final normalized = p.normalize(p.absolute(path));
     if (!seen.add(normalized) ||
-        !_mediaExtensions.contains(p.extension(normalized).toLowerCase())) {
+        !mediaExtensions.contains(p.extension(normalized).toLowerCase())) {
       continue;
     }
     if (await FileSystemEntity.type(normalized) == FileSystemEntityType.file) {
@@ -94,7 +199,7 @@ Future<List<AssetEntity>?> pickMediaFolder() async {
   if (dir == null) return null;
   final paths = [
     for (final f in Directory(dir).listSync().whereType<File>())
-      if (_mediaExtensions.contains(p.extension(f.path).toLowerCase())) f.path,
+      if (mediaExtensions.contains(p.extension(f.path).toLowerCase())) f.path,
   ]..sort();
   return [for (final path in paths) await readFileAsset(path)];
 }

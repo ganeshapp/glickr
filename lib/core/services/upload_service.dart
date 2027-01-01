@@ -10,13 +10,13 @@ import 'package:uuid/uuid.dart';
 import '../models/album.dart';
 import '../models/app_config.dart';
 import '../models/upload_job.dart';
-import '../platform.dart';
 import '../utils/album_captions.dart';
 import '../utils/album_conventions.dart';
 import 'commit_service.dart';
+import 'desktop_media.dart';
+import 'draft_store.dart';
 import 'git_data_service.dart';
 import 'github_rate_gate.dart';
-import 'desktop_media.dart';
 import 'media_cache_service.dart';
 import 'media_pipeline_service.dart';
 import 'upload_queue_service.dart';
@@ -89,6 +89,7 @@ class UploadService {
   final UploadQueueService _queue;
   final MediaPipelineService _media;
   final MediaCacheService _cache;
+  final Future<void> Function(String) _finishDraft;
 
   UploadService({
     required GitDataService git,
@@ -96,18 +97,18 @@ class UploadService {
     required UploadQueueService queue,
     required MediaPipelineService media,
     required MediaCacheService cache,
+    Future<void> Function(String) onDraftPublished = finishDraft,
   }) : _git = git,
        _commits = commits,
        _queue = queue,
        _media = media,
-       _cache = cache;
+       _cache = cache,
+       _finishDraft = onDraftPublished;
 
   /// Build a batch from picked assets and persist it before doing any work.
   ///
-  /// Numbers are reserved here, against three sources at once: what is already
-  /// in the album, the album's monotonic high-water mark, and anything an
-  /// earlier queued batch has claimed. Writing the whole batch to Hive before
-  /// touching the network is what makes the reservation survive a crash.
+  /// Stage under private names so no client-side path or ID can ever be
+  /// exposed. Public names are assigned only after the final bytes are known.
   Future<UploadJob> enqueue({
     required AppConfig config,
     required List<AssetEntity> assets,
@@ -119,41 +120,32 @@ class UploadService {
     Album? existingAlbum,
     Map<String, String> captions = const {},
     String? coverAssetId,
+    String? coverFileName,
+    List<String>? order,
+    Map<String, String> existingCaptions = const {},
+    String? draftId,
   }) async {
     final batchId = _uuid.v4();
 
-    // The cover is not a separate file - it is simply the album's first image.
-    // So "make this the cover" means "give this one the lowest number", which
-    // is done by ordering the assets here rather than by tagging one of them.
-    // That is the whole mechanism; nothing downstream knows about covers.
-    final ordered = [...assets];
-    if (coverAssetId != null) {
-      final index = ordered.indexWhere((a) => a.id == coverAssetId);
-      if (index > 0) ordered.insert(0, ordered.removeAt(index));
+    // A cover is a reference, never a reason to change the selection order.
+    // Only local asset IDs are persisted here. File names are resolved after
+    // reading the current branch, including on each retry.
+    if (isNewAlbum && assets.isEmpty) {
+      throw ArgumentError('Add a photo or video to create an album.');
     }
-
-    final existingNames = existingAlbum?.items.map((i) => i.name) ?? const [];
-    final pad = padWidthFor(existingNames);
-    var next = nextSequenceNumber(
-      existingNames: existingNames,
-      highWaterMark: existingAlbum?.nextNumber,
-      reservedMax: _queue.reservedMaxFor(albumFolder),
-    );
-
     final items = <UploadItem>[];
-    for (final asset in ordered) {
+    for (final asset in assets) {
       final ext = targetExtensionFor(asset);
       items.add(
         UploadItem(
           id: _uuid.v4(),
           batchId: batchId,
           sourceAssetId: asset.id,
-          targetName: sequenceFilename(next, ext, pad: pad),
+          targetName: 'stage-${items.length.toString().padLeft(6, '0')}$ext',
           caption: captions[asset.id],
           isVideo: asset.type == AssetType.video,
         ),
       );
-      next++;
     }
 
     final batch = UploadBatch(
@@ -164,6 +156,19 @@ class UploadService {
       summary: summary,
       note: note,
       qualityPresetName: preset.name,
+      draftId: draftId,
+      assetCount: items.length,
+      order:
+          order != null
+              ? List.of(order)
+              : [
+                if (existingAlbum != null)
+                  ...existingAlbum.allInDisplayOrder.map((item) => item.name),
+                for (final asset in assets) asset.id,
+              ],
+      coverAssetId: coverAssetId,
+      coverFileName: coverFileName,
+      existingCaptions: Map.of(existingCaptions),
     );
 
     await _queue.putJob(batch, items);
@@ -177,8 +182,19 @@ class UploadService {
     void Function(UploadProgress)? onProgress,
     bool Function()? isCancelled,
   }) async {
-    var items = _queue.loadItems(batch.id);
-    if (items.isEmpty) {
+    final items = _queue.loadItems(batch.id);
+    if (batch.landedSha != null) {
+      return _finishPublishedDraft(batch);
+    }
+    if (batch.editsAlbum &&
+        batch.assetCount != null &&
+        items.length != batch.assetCount) {
+      return _failBatch(
+        batch,
+        'Missing queued media. Cancel and reopen the draft.',
+      );
+    }
+    if (items.isEmpty && !batch.metadataOnly) {
       await _queue.removeBatch(batch.id);
       return const UploadFailed('This upload had no items left');
     }
@@ -204,7 +220,7 @@ class UploadService {
 
     try {
       // ---- Stage 1: compress everything that still needs it -------------
-      final staging = await UploadQueueService.stagingDir(batch.id);
+      Directory? staging;
 
       for (var index = 0; index < items.length; index++) {
         if (isCancelled?.call() ?? false) {
@@ -228,15 +244,16 @@ class UploadService {
           }
         }
 
-        report(label: item.targetName);
+        report(label: item.displayLabel);
         try {
           final processed = await _stage(
             item: item,
             batch: batch,
-            staging: staging,
-            onVideoProgress: item.isVideo
-                ? (v) => report(label: item.targetName, itemProgress: v)
-                : null,
+            staging: staging ??= await UploadQueueService.stagingDir(batch.id),
+            onVideoProgress:
+                item.isVideo
+                    ? (v) => report(label: item.displayLabel, itemProgress: v)
+                    : null,
           );
           items[index] = item.copyWith(
             state: UploadItemState.staged,
@@ -245,7 +262,16 @@ class UploadService {
             clearError: true,
           );
         } on MediaProcessingException catch (e) {
-          // One unconvertible file must never fail a thirty-item album.
+          // A saved draft is all-or-nothing. Keep failed items pending so
+          // a manual retry can prepare them again after the user fixes access.
+          if (isCancelled?.call() ?? false) {
+            return const UploadDeferred('Cancelled');
+          }
+          if (batch.editsAlbum) {
+            await _queue.putItem(item.copyWith(error: e.message));
+            return _failBatch(batch, e.message);
+          }
+          // Older queued uploads retain their best-effort behavior.
           items[index] = item.copyWith(
             state: UploadItemState.failed,
             error: e.message,
@@ -264,6 +290,13 @@ class UploadService {
 
         final path = item.stagedPath;
         if (path == null || !await File(path).exists()) {
+          if (batch.editsAlbum) {
+            await _queue.putItem(item.copyWith(state: UploadItemState.pending));
+            return _failBatch(
+              batch,
+              'A prepared file is missing. Retry to prepare it again.',
+            );
+          }
           items[index] = item.copyWith(
             state: UploadItemState.failed,
             error: 'The prepared file is missing - pick it again',
@@ -272,7 +305,7 @@ class UploadService {
           continue;
         }
 
-        report(label: item.targetName);
+        report(label: item.displayLabel);
         final bytes = await File(path).readAsBytes();
         final sha = await _git.createBlob(
           config.repoOwner,
@@ -298,38 +331,40 @@ class UploadService {
         );
       }
 
-      final uploadable = items
-          .where((i) => i.state == UploadItemState.blobCreated)
-          .toList();
-      final skipped = items
-          .where((i) => i.state == UploadItemState.failed)
-          .length;
+      final uploadable =
+          items.where((i) => i.state == UploadItemState.blobCreated).toList();
+      final skipped =
+          items.where((i) => i.state == UploadItemState.failed).length;
 
-      if (uploadable.isEmpty) {
-        // An attempt is burned even though nothing was tried. Every item here
-        // is already terminal, so a re-run cannot produce a different answer;
-        // without the increment the batch stays eligible forever and a manual
-        // retry re-enters this same dead end on every pass.
-        await _queue.putBatch(
-          batch.copyWith(
-            state: UploadBatchState.failed,
-            attempts: batch.attempts + 1,
-            error: 'Nothing could be prepared for upload',
-          ),
+      if (isCancelled?.call() ?? false) {
+        return const UploadDeferred('Cancelled');
+      }
+      if (batch.editsAlbum && uploadable.length != items.length) {
+        return _failBatch(
+          batch,
+          'Some files could not be prepared. Reopen the draft to check them.',
         );
-        return const UploadFailed('None of these files could be uploaded');
+      }
+      if (uploadable.isEmpty && !batch.metadataOnly) {
+        return _failBatch(batch, 'Nothing could be prepared for upload');
       }
 
       // ---- Stage 3: one commit ------------------------------------------
       report(label: 'Saving to GitHub');
+      var added = 0;
       final outcome = await _commits.commit(
         config: config,
-        message: _commitMessage(batch, uploadable.length),
-        // Rebuilt against a FRESH tree on every attempt. If the branch moved
-        // and our numbers are taken, this re-numbers and re-paths the same
-        // blobs; nothing is uploaded twice.
-        buildEntries: (tree) =>
-            _buildEntries(config, batch, uploadable, tree),
+        message:
+            batch.isNewAlbum
+                ? 'glickr: create album ${batch.albumFolder}'
+                : 'glickr: update album ${batch.albumFolder}',
+        // Rebuild against the live tree on every attempt. Blob addresses
+        // survive a rebase even when media names or positions have changed.
+        buildEntries: (tree) async {
+          final entries = await _buildEntries(config, batch, uploadable, tree);
+          added = entries.where((e) => isRenderableName(e.path)).length;
+          return entries;
+        },
       );
 
       final commitSha = switch (outcome) {
@@ -337,6 +372,14 @@ class UploadService {
         CommitNoop(:final commitSha) => commitSha,
       };
 
+      if (batch.draftId != null) {
+        final published = batch.copyWith(
+          landedSha: commitSha,
+          landedCount: added,
+        );
+        await _queue.putBatch(published);
+        return _finishPublishedDraft(published);
+      }
       for (final item in uploadable) {
         await _queue.putItem(item.copyWith(state: UploadItemState.done));
       }
@@ -344,10 +387,13 @@ class UploadService {
 
       return UploadCommitted(
         commitSha: commitSha,
-        itemCount: uploadable.length,
+        itemCount: added,
         skippedCount: skipped,
       );
     } catch (e) {
+      if (isCancelled?.call() ?? false) {
+        return const UploadDeferred('Cancelled');
+      }
       final deferred = _deferralFor(e);
       if (deferred != null) {
         await _queue.putBatch(batch.copyWith(state: UploadBatchState.waiting));
@@ -366,6 +412,35 @@ class UploadService {
     }
   }
 
+  Future<UploadFailed> _failBatch(UploadBatch batch, String error) async {
+    await _queue.putBatch(
+      batch.copyWith(
+        state: UploadBatchState.failed,
+        attempts: batch.attempts + 1,
+        error: error,
+      ),
+    );
+    return UploadFailed(error);
+  }
+
+  Future<UploadOutcome> _finishPublishedDraft(UploadBatch batch) async {
+    try {
+      await _finishDraft(batch.draftId!);
+      await _queue.removeBatch(batch.id);
+      return UploadCommitted(
+        commitSha: batch.landedSha!,
+        itemCount: batch.landedCount ?? batch.assetCount ?? 0,
+      );
+    } catch (_) {
+      // A local cleanup problem after a successful push is not a reason to
+      // replay edits on top of a potentially newer remote album.
+      return _failBatch(
+        batch,
+        'Album published. Retry to clear the saved draft.',
+      );
+    }
+  }
+
   Future<ProcessedMedia> _stage({
     required UploadItem item,
     required UploadBatch batch,
@@ -376,10 +451,7 @@ class UploadService {
     if (assetId == null) {
       throw const MediaProcessingException('This item is no longer available');
     }
-    final asset =
-        isDesktop
-            ? await readFileAsset(assetId)
-            : await AssetEntity.fromId(assetId);
+    final asset = await resolveMediaAsset(assetId);
     if (asset == null) {
       // The user deleted it from their gallery after queueing.
       throw const MediaProcessingException(
@@ -388,23 +460,24 @@ class UploadService {
     }
 
     final target = p.join(staging.path, item.targetName);
-    final processed = asset.type == AssetType.video
-        ? await _media.processVideo(
-            asset: asset,
-            preset: batch.preset,
-            targetPath: target,
-            onProgress: onVideoProgress,
-          )
-        : await _media.processPhoto(
-            asset: asset,
-            preset: batch.preset,
-            targetPath: target,
-          );
+    final processed =
+        asset.type == AssetType.video
+            ? await _media.processVideo(
+              asset: asset,
+              preset: batch.preset,
+              targetPath: target,
+              onProgress: onVideoProgress,
+            )
+            : await _media.processPhoto(
+              asset: asset,
+              preset: batch.preset,
+              targetPath: target,
+            );
 
     if (processed.bytes > MediaPipelineService.maxFileBytes) {
       await processed.file.delete().catchError((_) => processed.file);
       throw MediaProcessingException(
-        '${item.targetName} is ${formatBytes(processed.bytes)} after '
+        '${item.displayLabel} is ${formatBytes(processed.bytes)} after '
         'compression (limit '
         '${formatBytes(MediaPipelineService.maxFileBytes)}). '
         'Try a shorter clip or a lower quality.',
@@ -413,8 +486,8 @@ class UploadService {
     return processed;
   }
 
-  /// The tree entries for one batch: the media, the cover, `album.md`, and
-  /// `album.json`, all in a single commit.
+  /// Resolve all names against a single live tree so the media, text and
+  /// layout move together, even after a retry or a late filename collision.
   Future<List<TreeEntry>> _buildEntries(
     AppConfig config,
     UploadBatch batch,
@@ -423,138 +496,132 @@ class UploadService {
   ) async {
     final folder = batch.albumFolder;
     final prefix = '${config.albumFolderPath(folder)}/';
-    final existingNames = <String>{};
-
-    // Blob shas already published in this album. A git blob sha is a content
-    // address, so this answers "which of these exact files are in the repo"
-    // independently of what they are called.
-    final publishedShas = <String>{};
-    String? captionsSha;
-    String? noteSha;
-
+    if (tree.truncated) throw StateError('The album listing is incomplete.');
+    final files = <String, TreeNode>{};
     for (final node in tree.nodes) {
       if (!node.isBlob || !node.path.startsWith(prefix)) continue;
       final name = node.path.substring(prefix.length);
-      if (name.contains('/')) continue;
-      if (name == kCaptionsFile) {
-        captionsSha = node.sha;
-        continue;
-      }
-      if (name == kNoteFile) {
-        noteSha = node.sha;
-        continue;
-      }
-      existingNames.add(name);
-      publishedShas.add(node.sha);
+      if (!name.contains('/')) files[name] = node;
     }
 
-    var captions = AlbumCaptions.empty(folder);
-    var captionsReadable = true;
-    if (captionsSha != null) {
-      try {
-        captions = AlbumCaptions.parse(
-          folder,
-          await _git.fetchBlobText(
-            config.repoOwner,
-            config.repoName,
-            captionsSha,
-          ),
-        );
-      } catch (_) {
-        // Unreadable captions must not block the photos - but they must not be
-        // rewritten from nothing either. An album.json that exists and could
-        // not be read is NOT an album with no captions: writing a fresh one
-        // would delete every caption in the album and reset the monotonic
-        // high-water mark, which is exactly what lets a later upload inherit a
-        // deleted photo's caption. Commit the media, leave the sidecar alone.
-        captionsReadable = false;
-      }
+    final sidecar = files[kCaptionsFile];
+    final noteFile = files[kNoteFile];
+    final existing = files.keys.where(isRenderableName).toSet();
+    if (batch.metadataOnly && existing.isEmpty) {
+      throw StateError('The published album could not be found.');
     }
-
-    // Re-derive names against the tree we are actually committing on. On a
-    // first attempt this reproduces what enqueue() reserved; after a rebase it
-    // moves everything past whatever landed in the meantime.
-    final pad = padWidthFor(existingNames);
-    var next = nextSequenceNumber(
-      existingNames: existingNames,
-      highWaterMark: captions.next,
-    );
-
-    // The number space is shared across extensions - the site sorts one merged
-    // list - so allocation tracks NUMBERS, not filenames. Checking names would
-    // happily hand out 0002.jpg next to an existing 0002.mp4.
-    final usedNumbers = <int>{
-      for (final existing in existingNames)
-        if (parseSequenceNumber(existing) != null)
-          parseSequenceNumber(existing)!,
+    final published = <String, String>{
+      for (final name in existing) files[name]!.sha: name,
     };
 
-    final entries = <TreeEntry>[];
-    for (final item in items) {
-      // Finding this item's blob already under the album prefix means these
-      // exact bytes are published in this album ALREADY - which is what a
-      // batch that resumes after its ref update landed but whose response was
-      // lost looks like. Committing it again would not retry anything: every
-      // name is taken, so all of it would be renumbered and the album would
-      // hold a second copy of every photo. Skipping is also what lets the
-      // entry list come back empty, so CommitService reports a no-op and run()
-      // clears the batch instead of publishing duplicates.
-      if (publishedShas.contains(item.blobSha)) continue;
-
-      final ext = p.extension(item.targetName);
-      // Allocated from the live counter rather than the name reserved at
-      // enqueue time, since a name reserved before a rebase may be taken by
-      // now. The picker shows selection ORDER, not filenames, so nothing the
-      // user saw depends on the reserved value.
-      //
-      // There is deliberately no cover handling here. The cover is simply
-      // whichever image sorts first, so ordering the assets at enqueue time is
-      // the entire mechanism. Writing a separate `0.jpg` - which is what this
-      // used to do - stored the cover twice, so an album published one more
-      // file than the user picked and showed its cover twice, with the caption
-      // attached to only one of the two copies.
-      while (usedNumbers.contains(next)) {
-        next++;
-      }
-      final name = sequenceFilename(next, ext, pad: pad);
-      usedNumbers.add(next);
-      next++;
-      existingNames.add(name);
-
-      entries.add(TreeEntry.file('$prefix$name', item.blobSha!));
-      final caption = item.caption;
-      if (caption != null && caption.trim().isNotEmpty) {
-        captions = captions.withCaption(name, caption);
-      }
-    }
-
-    // Zero when every file in the batch was already in the tree.
-    final mediaEntryCount = entries.length;
-
-    // Never lowered by a deletion: this is what stops a future upload from
-    // inheriting a deleted photo's caption.
-    captions = captions.withNext(next).withPad(pad);
-
-    // Summary and note are only written when the album has none yet, so an
-    // upload never silently overwrites one edited on another device.
-    if (captions.summary.isEmpty) {
-      captions = captions.withSummary(batch.summary ?? '');
-    }
-    final note = batch.note?.trim();
-    if (note != null && note.isNotEmpty && noteSha == null) {
-      final sha = await _git.createBlob(
+    // A bad read cannot be treated as an empty sidecar. That would silently
+    // remove pre-existing captions, layout and the sequence high-water mark.
+    var captions = AlbumCaptions.empty(folder);
+    if (sidecar != null) {
+      final text = await _git.fetchBlobText(
         config.repoOwner,
         config.repoName,
-        Uint8List.fromList(utf8.encode('$note\n')),
+        sidecar.sha,
       );
-      entries.add(TreeEntry.file('$prefix$kNoteFile', sha));
+      if (text.trim().isEmpty && sidecar.size > 0) {
+        throw StateError('Could not read the album metadata. Please retry.');
+      }
+      captions = AlbumCaptions.parse(folder, text, strict: true);
+    }
+    final original = captions;
+
+    // Preserve filename behavior for older jobs queued by a previous release.
+    final pad = batch.useContentNames ? captions.pad : padWidthFor(existing);
+    var next =
+        batch.useContentNames
+            ? captions.next
+            : nextSequenceNumber(
+              existingNames: existing,
+              highWaterMark: captions.next,
+            );
+    final entries = <TreeEntry>[];
+    for (final caption in batch.existingCaptions.entries) {
+      if (existing.contains(caption.key)) {
+        captions = captions.withCaption(caption.key, caption.value);
+      }
     }
 
-    // The sidecar only ever changes as a consequence of committing media in
-    // this same commit, so with no media there is nothing to record - and
-    // rewriting it anyway would defeat the no-op above, since `updated` is a
-    // timestamp and every re-encode produces a different blob.
-    if (mediaEntryCount > 0 && captionsReadable && !captions.isEmpty) {
+    // A previously landed batch may return after a lost response. A matching
+    // SHA resolves the source ID to the existing name, including for layout.
+    final localNames = <String, String>{};
+    for (final item in items) {
+      final sha = item.blobSha!;
+      var name = published[sha];
+      if (name == null) {
+        final ext = p.extension(item.targetName);
+        name =
+            batch.useContentNames
+                ? _contentName(sha, ext, existing)
+                : sequenceFilename(next++, ext, pad: pad);
+        existing.add(name);
+        published[sha] = name;
+        entries.add(TreeEntry.file('$prefix$name', sha));
+        captions = captions.withCaption(name, item.caption);
+      } else if (batch.useContentNames &&
+          item.caption?.trim().isNotEmpty == true &&
+          !batch.existingCaptions.containsKey(name)) {
+        // An import of the same prepared photo reuses its existing URL.
+        // Blank input must not erase the caption on the published item.
+        captions = captions.withCaption(name, item.caption);
+      }
+      if (item.sourceAssetId != null) localNames[item.sourceAssetId!] = name;
+    }
+    if (entries.isNotEmpty) captions = captions.withNext(next).withPad(pad);
+
+    // A draft can interleave existing photos, clips, and local IDs in any
+    // order. Never persist a device path, stale name or duplicate. Keep any
+    // extra files from a newer remote version in their own relative order.
+    final order = batch.order;
+    if (order != null) {
+      final remaining = captions.displayOrder(existing).toSet();
+      final resolved = <String>[];
+      for (final id in order) {
+        final name = localNames[id] ?? id;
+        if (remaining.remove(name)) resolved.add(name);
+      }
+      captions = captions.withOrder([...resolved, ...remaining]);
+    }
+
+    final cover = localNames[batch.coverAssetId] ?? batch.coverFileName;
+    if (cover != null && existing.contains(cover) && isImageName(cover)) {
+      captions = captions.withCover(cover);
+    }
+
+    // Retain the old first-write-only behavior of already queued uploads.
+    // In drafts, null keeps the published value and an empty string clears it.
+    if (batch.summary != null &&
+        (batch.editsAlbum || captions.summary.isEmpty)) {
+      captions = captions.withSummary(batch.summary!);
+    }
+    final note = batch.note?.trim();
+    if (note != null && (batch.editsAlbum || noteFile == null)) {
+      if (note.isEmpty) {
+        if (noteFile != null) {
+          entries.add(TreeEntry.delete(noteFile.path, mode: noteFile.mode));
+        }
+      } else {
+        final bytes = Uint8List.fromList(utf8.encode('$note\n'));
+        if (noteFile?.sha != gitBlobSha(bytes)) {
+          final sha = await _git.createBlob(
+            config.repoOwner,
+            config.repoName,
+            bytes,
+          );
+          entries.add(TreeEntry.file('$prefix$kNoteFile', sha));
+        }
+      }
+    }
+
+    // Ignore 'updated' when comparing values, so re-running a successful
+    // batch cannot cause a second commit solely to update the timestamp.
+    final stamp = DateTime.utc(2000);
+    if (captions.encode(updatedAt: stamp) !=
+        original.encode(updatedAt: stamp)) {
       final sha = await _git.createBlob(
         config.repoOwner,
         config.repoName,
@@ -562,15 +629,24 @@ class UploadService {
       );
       entries.add(TreeEntry.file('$prefix$kCaptionsFile', sha));
     }
-
     return entries;
   }
 
-  String _commitMessage(UploadBatch batch, int count) {
-    final noun = count == 1 ? 'item' : 'items';
-    return batch.isNewAlbum
-        ? 'glickr: create album ${batch.albumFolder} with $count $noun'
-        : 'glickr: add $count $noun to ${batch.albumFolder}';
+  /// The SHA comes from GitHub after uploading the processed file. An exact
+  /// content match has already been reused above. If a different file owns
+  /// the short name, extend the prefix rather than replacing its contents.
+  String _contentName(String sha, String ext, Set<String> taken) {
+    final kind = ext == '.mp4' ? 'video' : 'photo';
+    for (var length = 16; length < sha.length; length += 8) {
+      final name = '$kind-${sha.substring(0, length)}$ext';
+      if (!taken.contains(name)) return name;
+    }
+    var name = '$kind-$sha$ext';
+    var suffix = 2;
+    while (taken.contains(name)) {
+      name = '$kind-$sha-${suffix++}$ext';
+    }
+    return name;
   }
 
   /// Classify an error as "will clear on its own" rather than a failure.
@@ -598,5 +674,4 @@ class UploadService {
     }
     return null;
   }
-
 }

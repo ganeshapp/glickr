@@ -289,7 +289,8 @@ void main() {
       );
       await tester.pump();
       await tester.pump();
-      expect(find.textContaining('upload in the order'), findsOneWidget);
+      expect(find.text('Review'), findsOneWidget);
+      expect(find.textContaining('to preview.'), findsOneWidget);
       // Lets the phone's thumbnail requests, which fail here, run out.
       for (var i = 0; i < 5; i++) {
         await tester.pump(const Duration(milliseconds: 100));

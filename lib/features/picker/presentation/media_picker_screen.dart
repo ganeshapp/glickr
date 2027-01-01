@@ -1,3 +1,4 @@
+import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -5,31 +6,32 @@ import 'package:photo_manager/photo_manager.dart';
 import '../../../core/models/album.dart';
 import '../../../core/models/app_config.dart';
 import '../../../core/platform.dart';
-import '../../../core/providers/albums_provider.dart';
 import '../../../core/providers/config_provider.dart';
 import '../../../core/providers/gallery_provider.dart';
 import '../../../core/providers/services_provider.dart';
 import '../../../core/services/desktop_media.dart';
 import '../../../core/services/media_pipeline_service.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/desktop_media_drop_target.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/glickr_shimmer.dart';
-import '../../../core/widgets/remote_media.dart';
-import 'upload_review_sheet.dart';
+import '../../../core/widgets/remote_media.dart' show VideoBadge;
+import '../../drafts/curation_view.dart';
+import '../../drafts/editor.dart' show DraftEditor;
+import '../../drafts/library.dart' show collect, notice;
 
-/// The device gallery grid.
-///
-/// The whole screen exists to capture one thing the system picker cannot give
-/// us: the ORDER the user tapped. glickr names uploads 0001, 0002, ... in that
-/// order and the website sorts by filename, so the tap order is the running
-/// order on the site.
+/// Collect local media for an album draft or the Inbox.
 class MediaPickerScreen extends ConsumerStatefulWidget {
-  /// Null means the user picks or creates the album after choosing photos.
   final Album? targetAlbum;
-
+  final String? draftId;
   final List<AssetEntity>? droppedAssets;
 
-  const MediaPickerScreen({super.key, this.targetAlbum, this.droppedAssets});
+  const MediaPickerScreen({
+    super.key,
+    this.targetAlbum,
+    this.draftId,
+    this.droppedAssets,
+  });
 
   @override
   ConsumerState<MediaPickerScreen> createState() => _MediaPickerScreenState();
@@ -60,12 +62,11 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
 
   final ScrollController _scroll = ScrollController();
 
-  /// Selection in tap order. This list IS the upload order.
-  final List<AssetEntity> _selected = [];
-
-  /// Asset id -> 1-based place in [_selected], rebuilt on every change so a
-  /// tile can render its badge without scanning the list.
-  final Map<String, int> _order = {};
+  // A photo can appear in several device albums. Keep one entry per ID
+  // across folder changes, file picks and full-screen reviews.
+  final Map<String, AssetEntity> _selection = {};
+  Iterable<AssetEntity> get _selected => _selection.values;
+  bool _busy = false;
 
   /// True until the OS has told us what is already granted. Without it the
   /// grid renders one frame of "Nothing to show here" - an empty gallery
@@ -99,19 +100,16 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
   /// somebody who granted it months ago.
   Future<void> _resolveAccess() async {
     if (!mounted) return;
-    if (widget.droppedAssets != null) {
-      final assets = widget.droppedAssets!;
-      ref.read(galleryNotifierProvider.notifier).loadDroppedMedia(assets);
-      setState(() {
-        _resolvingAccess = false;
-        _selected.addAll(assets);
-        for (var i = 0; i < assets.length; i++) {
-          _order[assets[i].id] = i + 1;
-        }
-      });
+    final dropped = widget.droppedAssets;
+    if (dropped != null) {
+      _addFiles(dropped);
       return;
     }
-    if (isDesktop) return _load();
+    // Show both file and folder choices before opening a native dialog.
+    if (isDesktop) {
+      setState(() => _resolvingAccess = false);
+      return;
+    }
     var granted = false;
     try {
       final state = await PhotoManager.getPermissionState(
@@ -134,12 +132,74 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
     }
   }
 
-  void _load() {
+  Future<void> _load() async {
+    if (_busy) return;
     setState(() {
+      _busy = true;
       _resolvingAccess = false;
       _explainPermission = false;
     });
-    ref.read(galleryNotifierProvider.notifier).requestAndLoad();
+    try {
+      await ref.read(galleryNotifierProvider.notifier).requestAndLoad();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _addFiles(List<AssetEntity> assets) {
+    final visible = {
+      for (final asset in ref.read(galleryNotifierProvider).assets)
+        asset.id: asset,
+      for (final asset in assets) asset.id: asset,
+    };
+    ref
+        .read(galleryNotifierProvider.notifier)
+        .loadDroppedMedia(visible.values.toList());
+    setState(() {
+      _resolvingAccess = false;
+      for (final asset in assets) {
+        if (isSupportedAsset(asset)) _selection[asset.id] = asset;
+      }
+    });
+  }
+
+  Future<void> _chooseFiles() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final files = await FileSelectorPlatform.instance.openFiles(
+        acceptedTypeGroups: [
+          XTypeGroup(
+            label: 'Photos and videos',
+            extensions: [
+              for (final extension in mediaExtensions) ...[
+                extension,
+                // GTK uses case-sensitive globs. Camera exports often use JPG.
+                if (isLinux) extension.toUpperCase(),
+              ],
+            ],
+          ),
+          if (isLinux) const XTypeGroup(label: 'All files'),
+        ],
+        confirmButtonText: 'Add files',
+      );
+      if (!mounted || files.isEmpty) return;
+      final assets = await droppedMediaAssets(files.map((file) => file.path));
+      if (!mounted) return;
+      if (assets.isNotEmpty) _addFiles(assets);
+      if (assets.length < files.length) {
+        notice(
+          context,
+          assets.isEmpty
+              ? 'Choose $mediaFormats files.'
+              : 'Added ${assets.length}. Other files were skipped.',
+        );
+      }
+    } catch (_) {
+      if (mounted) notice(context, 'Could not open those files. Try again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   void _onScroll() {
@@ -162,144 +222,103 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
 
   void _toggle(AssetEntity asset) {
     setState(() {
-      final index = _selected.indexWhere((a) => a.id == asset.id);
-      if (index == -1) {
-        _selected.add(asset);
-      } else {
-        _selected.removeAt(index);
-      }
-      _order
+      if (_selection.remove(asset.id) == null) _selection[asset.id] = asset;
+    });
+  }
+
+  Future<void> _review(
+    Iterable<AssetEntity> items, {
+    AssetEntity? initial,
+    bool compare = false,
+  }) async {
+    final assets = items.where(isSupportedAsset).toList();
+    final picks = await curateMedia(
+      context,
+      assets: assets,
+      selected: _selection.keys.toSet(),
+      initialIndex: initial == null ? 0 : assets.indexOf(initial),
+      compare: compare,
+    );
+    if (!mounted || picks == null) return;
+    // The review returns all picked IDs, including other albums' selections.
+    final known = {..._selection, for (final asset in assets) asset.id: asset};
+    setState(() {
+      _selection
         ..clear()
-        ..addEntries([
-          for (var i = 0; i < _selected.length; i++)
-            MapEntry(_selected[i].id, i + 1),
-        ]);
+        ..addEntries(picks.map((id) => MapEntry(id, known[id]!)));
     });
   }
 
   Future<void> _next() async {
-    var album = widget.targetAlbum;
-
-    if (album == null) {
-      final choice = await _chooseAlbum();
-      if (choice == null || !mounted) return;
-      album = choice.album;
-    }
-
-    final queued = await showUploadReviewSheet(
-      context,
-      // A copy: the picker stays alive under the sheet and its selection can
-      // still change if the sheet is dismissed.
-      assets: List<AssetEntity>.from(_selected),
-      album: album,
-    );
-    if (queued == true && mounted) {
-      Navigator.of(context).pop(true);
-    }
-  }
-
-  /// "Add to..." - one tap, no confirm step.
-  Future<_AlbumChoice?> _chooseAlbum() {
-    final albums = [...ref.read(albumsNotifierProvider).albums]
-      ..sort((a, b) => a.folder.compareTo(b.folder));
-
-    return showModalBottomSheet<_AlbumChoice>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder:
-          (context) => SafeArea(
-            top: false,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text('Add to', style: context.textTheme.titleLarge),
-                  ),
-                ),
-                Flexible(
-                  child: ListView(
-                    shrinkWrap: true,
-                    padding: const EdgeInsets.only(bottom: 12),
-                    children: [
-                      ListTile(
-                        leading: Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: context.colorScheme.primary.withValues(
-                              alpha: 0.12,
-                            ),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Icon(
-                            Icons.add_rounded,
-                            color: context.colorScheme.primary,
-                          ),
-                        ),
-                        title: const Text('New album'),
-                        subtitle: const Text('Creates a folder in your repo'),
-                        onTap:
-                            () => Navigator.of(
-                              context,
-                            ).pop(const _AlbumChoice(null)),
-                      ),
-                      if (albums.isNotEmpty)
-                        const Divider(indent: 20, endIndent: 20),
-                      for (final album in albums)
-                        _AlbumRow(
-                          album: album,
-                          onTap:
-                              () => Navigator.of(
-                                context,
-                              ).pop(_AlbumChoice(album)),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final result = await collect(
+        context,
+        ref,
+        List.of(_selected),
+        album: widget.targetAlbum,
+        draftId: widget.draftId,
+      );
+      if (!mounted || result == null) return;
+      final navigator = Navigator.of(context);
+      if (widget.draftId != null || result.inbox) {
+        navigator.pop();
+      } else {
+        navigator.pushReplacement<void, void>(
+          MaterialPageRoute<void>(
+            settings: RouteSettings(name: 'draft/${result.id}'),
+            builder: (_) => DraftEditor(id: result.id),
           ),
-    );
+        );
+      }
+    } catch (_) {
+      if (mounted) notice(context, 'Could not save your selection. Try again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(galleryNotifierProvider);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: _title(state),
-        actions: [
-          if (isDesktop)
-            IconButton(
-              icon: const Icon(Icons.folder_open_rounded),
-              tooltip: 'Choose folder',
-              onPressed: _load,
-            ),
-          if (_selected.isNotEmpty)
-            TextButton(
-              onPressed:
-                  () => setState(() {
-                    _selected.clear();
-                    _order.clear();
-                  }),
-              child: const Text('Clear'),
-            ),
-        ],
+    return DesktopMediaDropTarget(
+      enabled: !_busy,
+      label: 'Drop photos and videos to add to your selection',
+      onMedia: (assets) async => _addFiles(assets),
+      child: Scaffold(
+        appBar: AppBar(
+          title: _title(state),
+          actions: [
+            if (isDesktop && state.assets.isNotEmpty) ...[
+              IconButton(
+                icon: const Icon(Icons.add_photo_alternate_outlined),
+                tooltip: 'Choose files',
+                onPressed: _busy ? null : _chooseFiles,
+              ),
+              IconButton(
+                icon: const Icon(Icons.folder_open_rounded),
+                tooltip: 'Choose folder',
+                onPressed: _busy ? null : _load,
+              ),
+            ],
+            if (_selected.isNotEmpty)
+              TextButton(
+                onPressed: _busy ? null : () => setState(_selection.clear),
+                child: const Text('Clear'),
+              ),
+          ],
+        ),
+        body: _body(state),
+        bottomNavigationBar: _selected.isEmpty ? null : _bottomBar(context),
       ),
-      body: _body(state),
-      bottomNavigationBar: _selected.isEmpty ? null : _bottomBar(context),
     );
   }
 
   Widget _title(GalleryState state) {
     final bucket = state.activeBucket;
     if (bucket == null || state.buckets.isEmpty) {
-      return Text(isDesktop ? 'Add media' : 'Add photos');
+      return const Text('Add media');
     }
 
     return PopupMenuButton<AssetPathEntity>(
@@ -342,12 +361,23 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
 
     if (isDesktop && state.assets.isEmpty) {
       return EmptyState(
-        icon: Icons.folder_open_rounded,
-        title: 'Choose a folder of photos or videos',
-        body: state.error ?? 'glickr reads $mediaFormats.',
-        action: ElevatedButton(
-          onPressed: _load,
-          child: const Text('Choose folder'),
+        icon: Icons.add_photo_alternate_outlined,
+        title: 'Add photos and videos',
+        body: state.error ?? 'Drop files here or choose $mediaFormats files.',
+        action: Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 12,
+          runSpacing: 8,
+          children: [
+            ElevatedButton(
+              onPressed: _busy ? null : _chooseFiles,
+              child: const Text('Choose files'),
+            ),
+            OutlinedButton(
+              onPressed: _busy ? null : _load,
+              child: const Text('Choose folder'),
+            ),
+          ],
         ),
       );
     }
@@ -418,7 +448,7 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
                     ),
           )
         else ...[
-          _orderHint(context),
+          _reviewBar(state),
           Expanded(child: _grid(state)),
         ],
       ],
@@ -432,10 +462,10 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
   Widget _permissionPanel(BuildContext context) {
     return EmptyState(
       icon: Icons.photo_library_outlined,
-      title: 'glickr needs to see your photos',
+      title: 'Choose photos and videos',
       body:
-          'So you can pick what to upload. Nothing leaves your device until '
-          'you tap Upload.',
+          'Allow gallery access to select media. Your selections stay on '
+          'this device until you publish an album.',
       action: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -450,26 +480,37 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
     );
   }
 
-  /// The one line that lets this app skip a reorder feature entirely.
-  Widget _orderHint(BuildContext context) {
+  Widget _reviewBar(GalleryState state) {
+    final available = state.assets.where(isSupportedAsset).take(2).length;
+    final comparePicks = _selection.length >= 2;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            Icons.format_list_numbered_rounded,
-            size: 15,
-            color: context.colorScheme.primary,
-          ),
-          const SizedBox(width: 8),
           Expanded(
             child: Text(
-              "Files upload in the order you pick them - that's the order "
-              "they'll appear.",
+              isDesktop
+                  ? 'Click to select. Right-click to preview.'
+                  : 'Tap to select. Hold to preview.',
               style: context.textTheme.bodySmall,
             ),
           ),
+          TextButton.icon(
+            icon: const Icon(Icons.fullscreen_rounded),
+            label: const Text('Review'),
+            onPressed: available == 0 ? null : () => _review(state.assets),
+          ),
+          if (available > 1 || comparePicks)
+            IconButton(
+              icon: const Icon(Icons.compare_rounded),
+              tooltip: comparePicks ? 'Compare selected' : 'Compare',
+              onPressed:
+                  () => _review(
+                    comparePicks ? _selected : state.assets,
+                    initial: comparePicks ? null : _selected.firstOrNull,
+                    compare: true,
+                  ),
+            ),
         ],
       ),
     );
@@ -501,9 +542,11 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
           final supported = isSupportedAsset(asset);
           return _AssetTile(
             asset: asset,
-            order: _order[asset.id],
+            selected: _selection.containsKey(asset.id),
             supported: supported,
             onTap: supported ? () => _toggle(asset) : null,
+            onPreview:
+                supported ? () => _review(state.assets, initial: asset) : null,
           );
         },
       ),
@@ -527,7 +570,7 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
         ref.watch(configNotifierProvider)?.quality ?? QualityPreset.medium;
     final projected = projectedBatchBytes(
       ref.watch(mediaPipelineServiceProvider),
-      _selected,
+      _selected.toList(),
       preset,
     );
 
@@ -550,7 +593,7 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton(
-                  onPressed: _next,
+                  onPressed: _busy ? null : _next,
                   child: Text('Next - ${_selected.length} selected'),
                 ),
               ),
@@ -567,99 +610,32 @@ class _MediaPickerScreenState extends ConsumerState<MediaPickerScreen> {
   }
 }
 
-/// What the "Add to" sheet resolves to. A null [album] means "create one".
-class _AlbumChoice {
-  final Album? album;
-  const _AlbumChoice(this.album);
-}
-
-class _AlbumRow extends StatelessWidget {
-  final Album album;
-  final VoidCallback onTap;
-
-  const _AlbumRow({required this.album, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final items = album.gallery;
-    final count = items.length;
-
-    // Falls back to the first IMAGE rather than the first item: RemoteMedia
-    // decodes bytes as an image, so an album whose first file is a video would
-    // show a broken-image glyph here.
-    var cover = album.cover;
-    if (cover == null) {
-      for (final item in items) {
-        if (item.isImage) {
-          cover = item;
-          break;
-        }
-      }
-    }
-
-    return ListTile(
-      onTap: onTap,
-      leading: SizedBox(
-        width: 44,
-        height: 44,
-        child:
-            cover == null
-                ? Container(
-                  decoration: BoxDecoration(
-                    color: context.colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(
-                    Icons.photo_outlined,
-                    size: 20,
-                    color: context.colorScheme.onSurfaceVariant,
-                  ),
-                )
-                : RemoteMedia(
-                  album: album,
-                  item: cover,
-                  decodeWidth: 132,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-      ),
-      title: Text(album.title),
-      subtitle: Text(
-        '${album.folder}  ·  $count ${count == 1 ? 'item' : 'items'}',
-        overflow: TextOverflow.ellipsis,
-        style: AppTheme.mono(context, size: 12),
-      ),
-    );
-  }
-}
-
 /// One gallery tile.
 class _AssetTile extends StatelessWidget {
   final AssetEntity asset;
-
-  /// 1-based place in the selection, or null when unselected.
-  final int? order;
-
+  final bool selected;
   final bool supported;
   final VoidCallback? onTap;
+  final VoidCallback? onPreview;
 
   const _AssetTile({
     required this.asset,
-    required this.order,
+    required this.selected,
     required this.supported,
     this.onTap,
+    this.onPreview,
   });
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
-    final selected = order != null;
     final isVideo = asset.type == AssetType.video;
 
     return Semantics(
       button: supported,
       selected: selected,
       label: isVideo ? 'Video' : 'Photo',
-      hint: selected ? 'Number $order in this upload' : null,
+      hint: supported ? 'Long press to preview' : null,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -720,10 +696,18 @@ class _AssetTile extends StatelessWidget {
                           : null,
                 ),
               ),
-            Positioned(top: 4, right: 4, child: _OrderBadge(order: order)),
+            Positioned(
+              top: 4,
+              right: 4,
+              child: _SelectionBadge(selected: selected),
+            ),
             Material(
               type: MaterialType.transparency,
-              child: InkWell(onTap: onTap),
+              child: InkWell(
+                onTap: onTap,
+                onLongPress: onPreview,
+                onSecondaryTap: isDesktop ? onPreview : null,
+              ),
             ),
           ],
         ],
@@ -732,19 +716,13 @@ class _AssetTile extends StatelessWidget {
   }
 }
 
-/// The selection badge.
-///
-/// A NUMBER, not a checkmark. That number is the position the item will have
-/// on the website, because glickr names uploads in pick order and the site
-/// sorts by filename - showing it is what makes a reorder screen unnecessary.
-class _OrderBadge extends StatelessWidget {
-  final int? order;
-  const _OrderBadge({required this.order});
+class _SelectionBadge extends StatelessWidget {
+  final bool selected;
+  const _SelectionBadge({required this.selected});
 
   @override
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
-    final selected = order != null;
 
     return AnimatedContainer(
       duration: context.motion(const Duration(milliseconds: 140)),
@@ -765,15 +743,7 @@ class _OrderBadge extends StatelessWidget {
       alignment: Alignment.center,
       child:
           selected
-              ? Text(
-                '$order',
-                style: AppTheme.mono(
-                  context,
-                  size: 11,
-                  weight: FontWeight.w600,
-                  color: scheme.onPrimary,
-                ),
-              )
+              ? Icon(Icons.check_rounded, size: 16, color: scheme.onPrimary)
               : null,
     );
   }

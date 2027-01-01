@@ -40,6 +40,13 @@ class _RecordingWriteService extends AlbumWriteService {
   final List<String> deletes = [];
 
   @override
+  Future<CommitOutcome> setCoverFromExisting({
+    required AppConfig config,
+    required Album album,
+    required String fileName,
+  }) async => const CommitNoop('commit');
+
+  @override
   Future<CommitOutcome> setCaptions({
     required AppConfig config,
     required Album album,
@@ -306,22 +313,28 @@ void main() {
       expect(captions.forAlbum(album.folder), {'0002.jpg': 'Puncture'});
     });
 
-    test('staged captions follow the photos through a cover swap', () async {
-      // Setting a cover swaps two filenames, and the commit swaps their
-      // committed captions with them because a caption describes a picture.
-      // Unsaved typing has to travel the same way or Save puts it on the
-      // wrong photo.
-      final container = await boot(_RecordingWriteService());
+    test('changing the cover keeps staged captions on their files', () async {
       final album = _album();
+      final container = await boot(
+        _RecordingWriteService(),
+        repository: _StubRepository([
+          album.copyWith(captionsJson: '{"cover":"0002.jpg"}'),
+        ]),
+      );
       final captions = container.read(
         pendingCaptionsNotifierProvider.notifier,
       );
+      await captions.stage(album, '0001.jpg', 'First photo');
+      await captions.stage(album, '0002.jpg', 'Cover photo');
 
-      await captions.stage(album, '0002.jpg', 'Make this the cover');
-      await captions.swapFiles(album.folder, '0001.jpg', '0002.jpg');
+      final result = await container
+          .read(albumActionsProvider.notifier)
+          .setCover(album, album.items[1]);
 
+      expect(result.ok, isTrue);
       expect(captions.forAlbum(album.folder), {
-        '0001.jpg': 'Make this the cover',
+        '0001.jpg': 'First photo',
+        '0002.jpg': 'Cover photo',
       });
     });
   });

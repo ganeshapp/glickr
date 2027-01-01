@@ -32,9 +32,8 @@ class CaptionsUnreadableException implements Exception {
 /// Every album mutation that does not involve uploading new media.
 ///
 /// All of these are ONE commit each, which is the whole reason glickr uses the
-/// Git Data API. Over the Contents API, "set as cover" would be six
-/// unsequenced calls that can leave an album with two covers or none, and
-/// renaming a 67-file album would re-upload every byte in it.
+/// Git Data API. The cover, order and captions are metadata, so changing
+/// them never rewrites a media file or changes an existing public URL.
 class AlbumWriteService {
   final GitDataService _git;
   final CommitService _commits;
@@ -87,9 +86,10 @@ class AlbumWriteService {
         }
 
         if (trimmed != album.note) {
-          final existing = tree.nodes
-              .where((n) => n.isBlob && n.path == notePath)
-              .firstOrNull;
+          final existing =
+              tree.nodes
+                  .where((n) => n.isBlob && n.path == notePath)
+                  .firstOrNull;
           if (trimmed.isEmpty) {
             if (existing != null) {
               entries.add(TreeEntry.delete(notePath, mode: existing.mode));
@@ -129,9 +129,10 @@ class AlbumWriteService {
     }
     return _commits.commit(
       config: config,
-      message: captions.length == 1
-          ? 'glickr: caption ${captions.keys.first} in ${album.folder}'
-          : 'glickr: caption ${captions.length} items in ${album.folder}',
+      message:
+          captions.length == 1
+              ? 'glickr: caption ${captions.keys.first} in ${album.folder}'
+              : 'glickr: caption ${captions.length} items in ${album.folder}',
       buildEntries: (tree) async {
         var current = await _readCaptions(config, tree, album.folder);
         for (final entry in captions.entries) {
@@ -152,15 +153,15 @@ class AlbumWriteService {
     required Album album,
     required Set<String> fileNames,
   }) {
-    final paths = fileNames
-        .map((n) => config.albumFilePath(album.folder, n))
-        .toSet();
+    final paths =
+        fileNames.map((n) => config.albumFilePath(album.folder, n)).toSet();
 
     return _commits.commit(
       config: config,
-      message: fileNames.length == 1
-          ? 'glickr: remove ${fileNames.first} from ${album.folder}'
-          : 'glickr: remove ${fileNames.length} items from ${album.folder}',
+      message:
+          fileNames.length == 1
+              ? 'glickr: remove ${fileNames.first} from ${album.folder}'
+              : 'glickr: remove ${fileNames.length} items from ${album.folder}',
       buildEntries: (tree) async {
         final deletions = CommitService.deletionsFor(tree, paths);
         if (deletions.isEmpty) return const <TreeEntry>[];
@@ -231,18 +232,7 @@ class AlbumWriteService {
     );
   }
 
-  /// Make an existing album item the cover, by swapping it with the album's
-  /// current first image.
-  ///
-  /// The cover is not a separate file - it is whichever image sorts first - so
-  /// "set as cover" means "make this the first photo". That is a swap of two
-  /// names, which git expresses as four tree entries against the same base:
-  /// both paths are rewritten in one commit, so there is no intermediate state
-  /// where a name is taken twice, and no bytes move because blob shas are
-  /// content addresses.
-  ///
-  /// Only two files change, so every other photo's URL survives - which is why
-  /// this is a swap rather than a renumber of the whole album.
+  /// The cover is independent of both file names and display order.
   Future<CommitOutcome> setCoverFromExisting({
     required AppConfig config,
     required Album album,
@@ -251,55 +241,23 @@ class AlbumWriteService {
     if (!isImageName(fileName)) {
       throw ArgumentError('Only an image can be an album cover');
     }
-
     return _commits.commit(
       config: config,
       message: 'glickr: make $fileName the cover of ${album.folder}',
       buildEntries: (tree) async {
-        final prefix = '${config.albumFolderPath(album.folder)}/';
-        final inFolder = {
-          for (final node in tree.nodes)
-            if (node.isBlob && node.path.startsWith(prefix))
-              node.path.substring(prefix.length): node,
-        };
-
-        final chosen = inFolder[fileName];
-        if (chosen == null) return const <TreeEntry>[];
-
-        final currentCover = coverNameOf(inFolder.keys);
-        // Already first: nothing to do, and returning an empty list makes the
-        // commit a no-op rather than an empty commit.
-        if (currentCover == null || currentCover == fileName) {
+        final path = config.albumFilePath(album.folder, fileName);
+        if (fileName.contains('/') ||
+            !tree.nodes.any((n) => n.isBlob && n.path == path)) {
           return const <TreeEntry>[];
         }
-        final incumbent = inFolder[currentCover]!;
-
-        var captions = await _readCaptions(config, tree, album.folder);
-        final chosenCaption = captions.captionFor(fileName);
-        final incumbentCaption = captions.captionFor(currentCover);
-
-        final entries = <TreeEntry>[
-          TreeEntry.file(
-            '$prefix$currentCover',
-            chosen.sha,
-            mode: chosen.mode,
-          ),
-          TreeEntry.file(
-            '$prefix$fileName',
-            incumbent.sha,
-            mode: incumbent.mode,
-          ),
-        ];
-
-        // The captions swap with the photos - a caption describes a picture,
-        // not a filename.
-        captions = captions
-            .withCaption(currentCover, chosenCaption.isEmpty ? null : chosenCaption)
-            .withCaption(fileName, incumbentCaption.isEmpty ? null : incumbentCaption);
-        entries.addAll(
-          await _captionEntries(config, tree, album.folder, captions),
+        final metadata = await _readCaptions(config, tree, album.folder);
+        if (metadata.cover == fileName) return const <TreeEntry>[];
+        return _captionEntries(
+          config,
+          tree,
+          album.folder,
+          metadata.withCover(fileName),
         );
-        return entries;
       },
     );
   }
@@ -317,9 +275,8 @@ class AlbumWriteService {
     String folder,
   ) async {
     final path = config.albumFilePath(folder, kCaptionsFile);
-    final node = tree.nodes
-        .where((n) => n.isBlob && n.path == path)
-        .firstOrNull;
+    final node =
+        tree.nodes.where((n) => n.isBlob && n.path == path).firstOrNull;
     if (node == null) return AlbumCaptions.empty(folder);
 
     final String text;
@@ -340,7 +297,11 @@ class AlbumWriteService {
     if (text.isEmpty && node.size > 0) {
       throw CaptionsUnreadableException(folder);
     }
-    return AlbumCaptions.parse(folder, text);
+    try {
+      return AlbumCaptions.parse(folder, text, strict: true);
+    } catch (e) {
+      throw CaptionsUnreadableException(folder, e);
+    }
   }
 
   /// Tree entries that write [captions], or remove the file when it would
@@ -356,9 +317,8 @@ class AlbumWriteService {
     AlbumCaptions captions,
   ) async {
     final path = config.albumFilePath(folder, kCaptionsFile);
-    final existing = tree.nodes
-        .where((n) => n.isBlob && n.path == path)
-        .firstOrNull;
+    final existing =
+        tree.nodes.where((n) => n.isBlob && n.path == path).firstOrNull;
 
     if (captions.isEmpty) {
       return existing == null

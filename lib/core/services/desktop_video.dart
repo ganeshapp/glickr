@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 import 'package:pool/pool.dart';
+import 'package:video_compress/video_compress.dart';
 
 import '../platform.dart';
 
@@ -36,6 +37,7 @@ class DesktopVideoPoster extends ImageProvider<DesktopVideoPoster> {
   );
 
   Future<Uint8List?> _frame() async {
+    if (!isDesktop) return VideoCompress.getByteThumbnail(path, quality: 75);
     if (isMacOS) {
       return const MethodChannel(
         'glickr/video',

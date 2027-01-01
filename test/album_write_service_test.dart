@@ -154,11 +154,9 @@ void main() {
       final git = _StubGit(_withSidecar);
 
       await expectLater(
-        _service(git).deleteItems(
-          config: config,
-          album: album,
-          fileNames: {'0001.jpg'},
-        ),
+        _service(
+          git,
+        ).deleteItems(config: config, album: album, fileNames: {'0001.jpg'}),
         throwsA(isA<CaptionsUnreadableException>()),
       );
 
@@ -245,11 +243,76 @@ void main() {
     );
 
     expect(_entryFor(git.committed, 'trip/album.json')?.sha, isNotNull);
-    expect(
-      (jsonDecode(git.written.single) as Map)['items'],
-      {'0001.jpg': 'first caption'},
-    );
+    expect((jsonDecode(git.written.single) as Map)['items'], {
+      '0001.jpg': 'first caption',
+    });
   });
+
+  test(
+    'cover changes update only metadata, preserving names, order and captions',
+    () async {
+      final git = _StubGit(_withSidecar)
+        ..blobs['SJ'] = jsonEncode({
+          'next': 12,
+          'summary': 'Morning ride',
+          'order': ['0001.jpg', '0002.jpg'],
+          'items': {
+            '0001.jpg': 'Start',
+            '0002.jpg': {'caption': 'End', 'credit': 'Me'},
+          },
+        });
+      await _service(git).setCoverFromExisting(
+        config: config,
+        album: album,
+        fileName: '0002.jpg',
+      );
+      expect(git.committed!.single.path, 'trip/album.json');
+      final metadata = jsonDecode(git.written.single) as Map;
+      expect(metadata['cover'], '0002.jpg');
+      expect(metadata['order'], ['0001.jpg', '0002.jpg']);
+      expect(metadata['items'], {
+        '0001.jpg': 'Start',
+        '0002.jpg': {'caption': 'End', 'credit': 'Me'},
+      });
+      expect(metadata['next'], 12);
+      expect(metadata['summary'], 'Morning ride');
+    },
+  );
+
+  test(
+    'deleting a selected cover removes its order and caption in the same commit',
+    () async {
+      final git = _StubGit(_withSidecar)
+        ..blobs['SJ'] =
+            '{"order":["0002.jpg","0001.jpg"],"cover":"0002.jpg","next":12,"items":{"0002.jpg":"Bye"}}';
+      await _service(
+        git,
+      ).deleteItems(config: config, album: album, fileNames: {'0002.jpg'});
+      expect(git.commits, 1);
+      expect(_entryFor(git.committed, 'trip/0002.jpg')!.sha, isNull);
+      final metadata = jsonDecode(git.written.single) as Map;
+      expect(metadata, isNot(contains('cover')));
+      expect(metadata['order'], ['0001.jpg']);
+      expect(metadata['next'], 12);
+      expect(metadata['items'], isEmpty);
+    },
+  );
+
+  test(
+    'a malformed sidecar can still be opened but is never overwritten',
+    () async {
+      final git = _StubGit(_withSidecar)..blobs['SJ'] = '{broken';
+      await expectLater(
+        _service(git).setCoverFromExisting(
+          config: config,
+          album: album,
+          fileName: '0002.jpg',
+        ),
+        throwsA(isA<CaptionsUnreadableException>()),
+      );
+      expect(git.commits, 0);
+    },
+  );
 
   group('setDescription', () {
     const described = <TreeNode>[
@@ -270,9 +333,10 @@ void main() {
 }
 ''';
 
-    _StubGit describedGit() => _StubGit(described)
-      ..blobs['SJ'] = sidecar
-      ..blobs['SM'] = 'Long day\n';
+    _StubGit describedGit() =>
+        _StubGit(described)
+          ..blobs['SJ'] = sidecar
+          ..blobs['SM'] = 'Long day\n';
 
     // What the dialog was opened on.
     final opened = Album(
@@ -298,7 +362,9 @@ void main() {
         'trip/album.md',
       });
       final json =
-          jsonDecode(git.blobs[_entryFor(git.committed, 'trip/album.json')!.sha]!)
+          jsonDecode(
+                git.blobs[_entryFor(git.committed, 'trip/album.json')!.sha]!,
+              )
               as Map;
       expect(json['summary'], 'Coast ride');
       expect(json['next'], 12);

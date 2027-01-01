@@ -40,9 +40,8 @@ class UploadItem {
   final String id;
   final String batchId;
 
-  /// photo_manager asset id, kept only for the thumbnail in the tray. Never
-  /// the source of truth: the original can be deleted from the gallery between
-  /// queueing and uploading.
+  /// Gallery asset ID or absolute path used to prepare the original file.
+  /// Once staged, an upload can proceed without access to its source.
   final String? sourceAssetId;
 
   /// Absolute path of the compressed file under the app's own documents
@@ -51,12 +50,15 @@ class UploadItem {
   final String? stagedPath;
   final int stagedBytes;
 
-  /// Final basename, e.g. `0007.jpg`.
-  ///
-  /// LATE-BOUND on purpose: if the branch moves and the number is taken, this
-  /// is rewritten and the file is committed under a new name with the SAME
-  /// blob, so nothing is re-uploaded.
+  /// Private staging basename, never the public name of a draft upload.
+  /// The public name depends on the prepared bytes and the live repository.
   final String targetName;
+
+  String get displayLabel {
+    final text = caption?.trim();
+    if (text != null && text.isNotEmpty) return text;
+    return isVideo ? 'Video' : 'Photo';
+  }
 
   final String? caption;
   final bool isVideo;
@@ -159,11 +161,36 @@ class UploadBatch {
   /// itself is identical either way, because git has no directories.
   final bool isNewAlbum;
 
-  /// For a new album: the `album.json` summary.
+  /// Set or clear the `album.json` summary.
   final String? summary;
 
-  /// For a new album: the `album.md` note.
+  /// Set or clear the `album.md` note.
   final String? note;
+
+  /// A draft can combine published filenames with local asset IDs. Only
+  /// filenames resolved against the current commit tree reach album.json.
+  final String? draftId;
+  final List<String>? order;
+  final String? coverFileName;
+  final String? coverAssetId;
+  final Map<String, String> existingCaptions;
+
+  /// Distinguish a deliberate metadata-only edit from a damaged media queue.
+  final int? assetCount;
+
+  /// The commit is durable. Any retry now only finishes local cleanup.
+  final String? landedSha;
+
+  /// New media entries, excluding re-imports of already published files.
+  final int? landedCount;
+
+  bool get editsAlbum =>
+      draftId != null ||
+      order != null ||
+      coverFileName != null ||
+      existingCaptions.isNotEmpty;
+  bool get metadataOnly => editsAlbum && assetCount == 0;
+  bool get useContentNames => draftId != null || order != null;
 
   final String qualityPresetName;
   final DateTime createdAt;
@@ -178,6 +205,14 @@ class UploadBatch {
     this.isNewAlbum = false,
     this.summary,
     this.note,
+    this.draftId,
+    this.order,
+    this.coverFileName,
+    this.coverAssetId,
+    this.existingCaptions = const {},
+    this.assetCount,
+    this.landedSha,
+    this.landedCount,
     this.qualityPresetName = 'medium',
     this.state = UploadBatchState.queued,
     this.attempts = 0,
@@ -192,6 +227,8 @@ class UploadBatch {
   bool get canAutoRetry => attempts < maxAttempts;
 
   UploadBatch copyWith({
+    String? landedSha,
+    int? landedCount,
     String? state,
     int? attempts,
     String? error,
@@ -204,6 +241,14 @@ class UploadBatch {
       isNewAlbum: isNewAlbum,
       summary: summary,
       note: note,
+      draftId: draftId,
+      order: order,
+      coverFileName: coverFileName,
+      coverAssetId: coverAssetId,
+      existingCaptions: existingCaptions,
+      assetCount: assetCount,
+      landedSha: landedSha ?? this.landedSha,
+      landedCount: landedCount ?? this.landedCount,
       qualityPresetName: qualityPresetName,
       state: state ?? this.state,
       attempts: attempts ?? this.attempts,
@@ -217,6 +262,14 @@ class UploadBatch {
     'isNewAlbum': isNewAlbum,
     'summary': summary,
     'note': note,
+    'draftId': draftId,
+    'order': order,
+    'coverFileName': coverFileName,
+    'coverAssetId': coverAssetId,
+    'existingCaptions': existingCaptions,
+    'assetCount': assetCount,
+    'landedSha': landedSha,
+    'landedCount': landedCount,
     'qualityPresetName': qualityPresetName,
     'createdAt': createdAt.toIso8601String(),
     'state': state,
@@ -237,6 +290,16 @@ class UploadBatch {
       isNewAlbum: map['isNewAlbum'] as bool? ?? false,
       summary: map['summary'] as String?,
       note: map['note'] as String?,
+      draftId: map['draftId'] as String?,
+      order: (map['order'] as List?)?.cast<String>().toList(),
+      coverFileName: map['coverFileName'] as String?,
+      coverAssetId: map['coverAssetId'] as String?,
+      existingCaptions: Map<String, String>.from(
+        map['existingCaptions'] as Map? ?? const {},
+      ),
+      assetCount: (map['assetCount'] as num?)?.toInt(),
+      landedSha: map['landedSha'] as String?,
+      landedCount: (map['landedCount'] as num?)?.toInt(),
       qualityPresetName: map['qualityPresetName'] as String? ?? 'medium',
       state: map['state'] as String? ?? UploadBatchState.queued,
       attempts: (map['attempts'] as num?)?.toInt() ?? 0,
@@ -255,7 +318,8 @@ class UploadJob {
   int get total => items.length;
   int get completed =>
       items.where((i) => i.state == UploadItemState.done).length;
-  int get failed => items.where((i) => i.state == UploadItemState.failed).length;
+  int get failed =>
+      items.where((i) => i.state == UploadItemState.failed).length;
 
   /// Progress by BYTES, not item count.
   ///

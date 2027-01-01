@@ -29,7 +29,7 @@ class ActionResult {
 ///
 /// Each one also keeps STAGED captions in step with what it just did, HERE
 /// rather than in the screen that called it. A staged caption is filed under
-/// (folder, filename), so a delete, a rename or a cover swap moves the ground
+/// (folder, filename), so a delete or a rename moves the ground
 /// under it - and when that bookkeeping lived in the screens, the album screen
 /// did it and the album LIST silently did not: renaming from the list stranded
 /// unsaved captions on a dead folder, and deleting from it left them to
@@ -51,9 +51,7 @@ class AlbumActions extends _$AlbumActions {
     state = true;
     try {
       await operation();
-      // Re-read rather than patching local state: a commit may have renumbered
-      // or renamed things, and guessing at the result is how the app and the
-      // repo start disagreeing.
+      // A commit may also pick up remote edits. Re-read the published album.
       await ref.read(albumsNotifierProvider.notifier).refresh(force: true);
       return const ActionResult.success();
     } catch (e) {
@@ -115,9 +113,7 @@ class AlbumActions extends _$AlbumActions {
     );
     if (result.ok) {
       await ref.read(albumsNotifierProvider.notifier).removeLocal(album.folder);
-      // Deleting the folder deletes album.json with it, so a recreated album
-      // of the same name starts numbering at 0001.jpg again - staged captions
-      // left behind would surface as the captions of unrelated new photos.
+      // A future album at the same path must not inherit the old drafts.
       await _captions.discard(album.folder);
     }
     return result;
@@ -171,11 +167,9 @@ class AlbumActions extends _$AlbumActions {
     if (!item.isImage) {
       return const ActionResult.failure('Only a photo can be the album cover');
     }
-    // Captured before the commit, which renames both files.
-    final incumbent = album.cover?.name;
-
+    // Caption drafts are keyed by filename, unchanged by a cover edit.
     final config = ref.read(configNotifierProvider)!;
-    final result = await _run(
+    return _run(
       () => ref
           .read(albumWriteServiceProvider)
           .setCoverFromExisting(
@@ -184,14 +178,6 @@ class AlbumActions extends _$AlbumActions {
             fileName: item.name,
           ),
     );
-    if (result.ok && incumbent != null && incumbent != item.name) {
-      // The commit swaps the two photos' COMMITTED captions along with their
-      // filenames, because a caption describes a picture rather than a name. A
-      // staged edit has to travel the same way or the next Save would put
-      // unsaved typing on the other photo.
-      await _captions.swapFiles(album.folder, incumbent, item.name);
-    }
-    return result;
   }
 
   String _message(Object error) {

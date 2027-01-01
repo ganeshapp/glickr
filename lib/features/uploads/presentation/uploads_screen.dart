@@ -47,38 +47,39 @@ class UploadsScreen extends ConsumerWidget {
             _Header(state: state),
             Divider(height: 1, color: context.colorScheme.outlineVariant),
             Expanded(
-              child: rows.isEmpty
-                  // The sheet's scroll controller still has to reach a
-                  // scrollable when there is nothing to scroll, or dragging
-                  // the sheet stops working the moment the queue drains.
-                  ? CustomScrollView(
-                      controller: controller,
-                      slivers: const [
-                        SliverFillRemaining(
-                          hasScrollBody: false,
-                          child: EmptyState(
-                            icon: Icons.cloud_upload_outlined,
-                            title: 'Nothing uploading',
-                            body: 'Uploads in progress will show up here.',
+              child:
+                  rows.isEmpty
+                      // The sheet's scroll controller still has to reach a
+                      // scrollable when there is nothing to scroll, or dragging
+                      // the sheet stops working the moment the queue drains.
+                      ? CustomScrollView(
+                        controller: controller,
+                        slivers: const [
+                          SliverFillRemaining(
+                            hasScrollBody: false,
+                            child: EmptyState(
+                              icon: Icons.cloud_upload_outlined,
+                              title: 'Nothing uploading',
+                              body: 'Uploads in progress will show up here.',
+                            ),
                           ),
-                        ),
-                      ],
-                    )
-                  : ListView.builder(
-                      controller: controller,
-                      padding: const EdgeInsets.only(bottom: 24),
-                      itemCount: rows.length,
-                      itemBuilder: (context, index) {
-                        final row = rows[index];
-                        return switch (row) {
-                          _JobHeaderRow(:final job) => _JobHeader(job: job),
-                          _ItemRow(:final job, :final item) => _ItemTile(
-                            job: job,
-                            item: item,
-                          ),
-                        };
-                      },
-                    ),
+                        ],
+                      )
+                      : ListView.builder(
+                        controller: controller,
+                        padding: const EdgeInsets.only(bottom: 24),
+                        itemCount: rows.length,
+                        itemBuilder: (context, index) {
+                          final row = rows[index];
+                          return switch (row) {
+                            _JobHeaderRow(:final job) => _JobHeader(job: job),
+                            _ItemRow(:final job, :final item) => _ItemTile(
+                              job: job,
+                              item: item,
+                            ),
+                          };
+                        },
+                      ),
             ),
           ],
         );
@@ -171,10 +172,11 @@ class _Header extends ConsumerWidget {
               children: [
                 if (state.hasFailures)
                   TextButton(
-                    onPressed: () =>
-                        ref
-                            .read(uploadQueueNotifierProvider.notifier)
-                            .retryAll(),
+                    onPressed:
+                        () =>
+                            ref
+                                .read(uploadQueueNotifierProvider.notifier)
+                                .retryAll(),
                     child: const Text('Retry all'),
                   ),
                 if (state.hasWork)
@@ -196,26 +198,27 @@ class _Header extends ConsumerWidget {
 Future<void> _confirmCancelAll(BuildContext context, WidgetRef ref) async {
   final stop = await showDialog<bool>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: const Text('Stop uploading?'),
-      content: const Text(
-        "Anything already added to an album stays there. The rest won't be "
-        'uploaded.',
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(dialogContext).pop(false),
-          child: const Text('Keep uploading'),
-        ),
-        TextButton(
-          style: TextButton.styleFrom(
-            foregroundColor: Theme.of(dialogContext).colorScheme.error,
+    builder:
+        (dialogContext) => AlertDialog(
+          title: const Text('Stop uploading?'),
+          content: const Text(
+            "Anything already added to an album stays there. The rest won't be "
+            'uploaded.',
           ),
-          onPressed: () => Navigator.of(dialogContext).pop(true),
-          child: const Text('Stop'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Keep uploading'),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(dialogContext).colorScheme.error,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Stop'),
+            ),
+          ],
         ),
-      ],
-    ),
   );
   if (stop != true) return;
 
@@ -225,17 +228,16 @@ Future<void> _confirmCancelAll(BuildContext context, WidgetRef ref) async {
   if (context.mounted) await Navigator.of(context).maybePop();
 }
 
-class _JobHeader extends StatelessWidget {
+class _JobHeader extends ConsumerWidget {
   final UploadJob job;
 
   const _JobHeader({required this.job});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final scheme = context.colorScheme;
-    final error = job.batch.state == UploadBatchState.failed
-        ? job.batch.error
-        : null;
+    final error =
+        job.batch.state == UploadBatchState.failed ? job.batch.error : null;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 20, 20, 6),
@@ -254,7 +256,9 @@ class _JobHeader extends StatelessWidget {
               ),
               const SizedBox(width: 12),
               Text(
-                '${job.completed} of ${job.total}',
+                job.batch.metadataOnly
+                    ? 'Album edits'
+                    : '${job.completed} of ${job.total}',
                 style: AppTheme.mono(context, size: 12),
               ),
             ],
@@ -270,6 +274,14 @@ class _JobHeader extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: context.textTheme.bodySmall?.copyWith(color: scheme.error),
             ),
+            if (job.batch.draftId != null && job.batch.landedSha == null)
+              TextButton(
+                onPressed:
+                    () => ref
+                        .read(uploadQueueNotifierProvider.notifier)
+                        .cancelBatch(job.batch.id),
+                child: const Text('Remove from queue and keep draft'),
+              ),
           ],
         ],
       ),
@@ -287,9 +299,13 @@ class _ItemTile extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = context.colorScheme;
     final appColors = context.appColors;
-    final failed = item.state == UploadItemState.failed;
+    final failed = item.state == UploadItemState.failed || item.error != null;
 
     final (String label, Color color) = switch (item.state) {
+      UploadItemState.pending when item.error != null => (
+        item.error!,
+        scheme.error,
+      ),
       UploadItemState.pending => ('Waiting', scheme.onSurfaceVariant),
       UploadItemState.staged => (
         _withSize('Ready', item.stagedBytes),
@@ -330,7 +346,7 @@ class _ItemTile extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  item.targetName,
+                  item.displayLabel,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: AppTheme.mono(
@@ -354,12 +370,13 @@ class _ItemTile extends ConsumerWidget {
           // the commit and the rest of the album still uploads, so there is
           // nothing left to remove - and a button that quietly cancelled the
           // other twenty-nine photos would be the opposite of what it says.
-          if (failed && _isBeyondSaving(job))
+          if (job.batch.draftId == null && failed && _isBeyondSaving(job))
             TextButton(
               style: TextButton.styleFrom(foregroundColor: scheme.error),
-              onPressed: () => ref
-                  .read(uploadQueueNotifierProvider.notifier)
-                  .cancelBatch(job.batch.id),
+              onPressed:
+                  () => ref
+                      .read(uploadQueueNotifierProvider.notifier)
+                      .cancelBatch(job.batch.id),
               child: const Text('Remove'),
             )
           else

@@ -20,10 +20,8 @@ import 'album_conventions.dart';
 ///   * UNKNOWN KEYS ROUND-TRIP. Someone who adds a top-level `"credits"` must
 ///     not have it silently deleted by the next app write.
 ///
-/// `next` is a monotonic high-water mark that deletion never lowers. It is the
-/// primary defence against the hazard the concept notes call out: a deleted
-/// `0003.jpg` freeing its slot for a later upload, which would then inherit
-/// the dead photo's caption.
+/// Older clients use a monotonic `next` counter. Keep it intact when
+/// publishing a draft, including after a deletion.
 class AlbumCaptions {
   static const int currentVersion = 1;
 
@@ -35,6 +33,9 @@ class AlbumCaptions {
   /// album has none, and then not written at all.
   final String summary;
 
+  /// Optional layout. Basenames stay stable when the layout changes.
+  final List<String> order;
+  final String? cover;
   final Map<String, Object> items;
 
   /// Top-level keys glickr does not own, preserved verbatim on write.
@@ -45,6 +46,8 @@ class AlbumCaptions {
     this.pad = kDefaultPadWidth,
     this.next = 1,
     this.summary = '',
+    this.order = const [],
+    this.cover,
     this.items = const {},
     this.extras = const {},
   });
@@ -53,17 +56,26 @@ class AlbumCaptions {
 
   /// Parse [source], falling back to an empty set for anything unreadable.
   ///
-  /// Never throws. A hand-mangled `album.json` should cost the user their
-  /// captions, not their ability to open the album.
-  factory AlbumCaptions.parse(String album, String? source) {
+  /// Reads can still show a gallery when album.json is malformed. Writes
+  /// use [strict] to avoid replacing unreadable data with an empty album.
+  factory AlbumCaptions.parse(
+    String album,
+    String? source, {
+    bool strict = false,
+  }) {
     if (source == null || source.trim().isEmpty) {
       return AlbumCaptions.empty(album);
     }
     try {
       final decoded = jsonDecode(source);
-      if (decoded is! Map) return AlbumCaptions.empty(album);
+      if (decoded is! Map) {
+        throw const FormatException('Expected an album object');
+      }
 
       final rawItems = decoded['items'];
+      if (strict && rawItems != null && rawItems is! Map) {
+        throw const FormatException('Invalid album captions');
+      }
       final items = <String, Object>{};
       if (rawItems is Map) {
         rawItems.forEach((key, value) {
@@ -84,7 +96,14 @@ class AlbumCaptions {
         extras[key] = entry.value;
       }
 
+      final order = decoded['order'];
+      final cover = decoded['cover'];
       return AlbumCaptions(
+        order:
+            order is List
+                ? order.whereType<String>().toSet().toList()
+                : const [],
+        cover: cover is String && isImageName(cover) ? cover : null,
         album: decoded['album'] as String? ?? album,
         pad: _asInt(decoded['pad']) ?? kDefaultPadWidth,
         next: _asInt(decoded['next']) ?? 1,
@@ -96,6 +115,7 @@ class AlbumCaptions {
         extras: extras,
       );
     } catch (_) {
+      if (strict) rethrow;
       return AlbumCaptions.empty(album);
     }
   }
@@ -108,7 +128,34 @@ class AlbumCaptions {
     'updated',
     'summary',
     'items',
+    'order',
+    'cover',
   };
+
+  /// Follow the saved sequence, then append any new or unlisted media in
+  /// legacy filename order. Only exact matches against the live tree count.
+  List<String> displayOrder(Iterable<String> names) {
+    final remaining = sortForDisplay(names).toSet();
+    return [
+      for (final name in order)
+        if (remaining.remove(name)) name,
+      ...remaining,
+    ];
+  }
+
+  String? coverFor(Iterable<String> names) {
+    final ordered = displayOrder(names);
+    if (cover != null && ordered.contains(cover) && isImageName(cover!)) {
+      return cover;
+    }
+    return ordered.where(isImageName).firstOrNull;
+  }
+
+  AlbumCaptions withOrder(Iterable<String> values) =>
+      _copy(order: values.toSet().toList());
+
+  AlbumCaptions withCover(String? fileName) =>
+      _copy(cover: fileName, clearCover: fileName == null);
 
   /// The caption for [fileName], or '' when it has none.
   String captionFor(String fileName) {
@@ -162,19 +209,27 @@ class AlbumCaptions {
   /// there is no window in which a photo is gone but its caption survives to
   /// be inherited by a future upload.
   AlbumCaptions withoutFiles(Iterable<String> fileNames) {
-    final updated = Map<String, Object>.from(items);
-    for (final name in fileNames) {
-      updated.remove(name);
-    }
-    return _copy(items: updated);
+    final removed = fileNames.toSet();
+    return _copy(
+      items: Map<String, Object>.from(items)
+        ..removeWhere((name, _) => removed.contains(name)),
+      order: order.where((name) => !removed.contains(name)).toList(),
+      clearCover: removed.contains(cover),
+    );
   }
 
-  /// Rename an entry, following a file that moved (a cover swap, say).
+  /// Rename an entry, following a file that moved.
   AlbumCaptions renamed(String from, String to) {
-    if (!items.containsKey(from)) return this;
+    if (!items.containsKey(from) && !order.contains(from) && cover != from) {
+      return this;
+    }
     final updated = Map<String, Object>.from(items);
-    updated[to] = updated.remove(from)!;
-    return _copy(items: updated);
+    if (updated.containsKey(from)) updated[to] = updated.remove(from)!;
+    return _copy(
+      items: updated,
+      order: order.map((name) => name == from ? to : name).toSet().toList(),
+      cover: cover == from ? to : cover,
+    );
   }
 
   /// Drop entries whose file no longer exists in the album.
@@ -184,13 +239,13 @@ class AlbumCaptions {
   /// commit for this on every album open - let it ride along on the next write
   /// glickr makes anyway.
   AlbumCaptions withoutOrphans(Set<String> existingFileNames) {
-    final updated = <String, Object>{};
-    for (final entry in items.entries) {
-      if (existingFileNames.contains(entry.key)) {
-        updated[entry.key] = entry.value;
-      }
-    }
-    return _copy(items: updated);
+    return withoutFiles(
+      {
+        ...items.keys,
+        ...order,
+        if (cover != null) cover!,
+      }.difference(existingFileNames),
+    );
   }
 
   /// Raise the high-water mark. Never lowers it: that is the whole point.
@@ -203,12 +258,20 @@ class AlbumCaptions {
   AlbumCaptions withSummary(String value) => _copy(summary: value.trim());
 
   bool get isEmpty =>
-      items.isEmpty && extras.isEmpty && next <= 1 && summary.isEmpty;
+      items.isEmpty &&
+      extras.isEmpty &&
+      next <= 1 &&
+      summary.isEmpty &&
+      order.isEmpty &&
+      cover == null;
 
   AlbumCaptions _copy({
     int? pad,
     int? next,
     String? summary,
+    List<String>? order,
+    String? cover,
+    bool clearCover = false,
     Map<String, Object>? items,
     Map<String, dynamic>? extras,
   }) {
@@ -217,6 +280,8 @@ class AlbumCaptions {
       pad: pad ?? this.pad,
       next: next ?? this.next,
       summary: summary ?? this.summary,
+      order: order ?? this.order,
+      cover: clearCover ? null : (cover ?? this.cover),
       items: items ?? this.items,
       extras: extras ?? this.extras,
     );
@@ -241,6 +306,9 @@ class AlbumCaptions {
     if (summary.isNotEmpty) {
       buffer.write('  "summary": ${jsonEncode(summary)},\n');
     }
+
+    if (order.isNotEmpty) buffer.write('  "order": ${jsonEncode(order)},\n');
+    if (cover != null) buffer.write('  "cover": ${jsonEncode(cover)},\n');
 
     for (final entry in extras.entries) {
       buffer.write('  ${jsonEncode(entry.key)}: ${jsonEncode(entry.value)},\n');

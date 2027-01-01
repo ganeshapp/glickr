@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.0 — 2027-01-01
+
+- Share photos and videos to glickr on Android. Start an album, add to an existing draft or album, or save for later in the Inbox.
+- Resume autosaved drafts on the same device. On desktop, choose individual files or a folder, or drop media into a draft.
+- Review new media full screen, compare similar shots side by side and choose what to keep.
+- Rearrange individual items or groups, sort dated imports oldest first, and choose a cover without moving the photo.
+- Publish media, captions, summary, notes, order and cover together. A failed upload keeps the draft available for retry.
+- Give new media stable names based on the prepared files. Identical files in the same album reuse their URLs. Existing filenames stay intact.
+- Store order and cover in `album.json`. Site generators need to read these fields to show the chosen layout. Older albums still open in filename order with the first photo as cover.
+
 ## 1.3.0 — 2026-12-21
 
 - Add MP4, MOV and M4V videos on macOS and Linux. Choose a folder or drop files on the album list or an open album.

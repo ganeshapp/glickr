@@ -51,6 +51,86 @@ void main() {
     });
   });
 
+  group('optional layout', () {
+    const names = ['0003.jpg', '0001.jpg', '0002.mp4', '0004.png'];
+
+    test('legacy albums sort by filename and use the first photo', () {
+      final metadata = AlbumCaptions.empty('trip');
+      expect(metadata.displayOrder(names), [
+        '0001.jpg',
+        '0002.mp4',
+        '0003.jpg',
+        '0004.png',
+      ]);
+      expect(metadata.coverFor(names), '0001.jpg');
+      expect(jsonDecode(metadata.encode()), isNot(contains('order')));
+      expect(jsonDecode(metadata.encode()), isNot(contains('cover')));
+    });
+
+    test(
+      'unlisted files append in sorted order, ignoring stale or repeated names',
+      () {
+        final metadata = AlbumCaptions.parse(
+          'trip',
+          '{"order":["0002.mp4","0003.jpg",4,"gone.jpg","0002.mp4"],"cover":"0001.jpg"}',
+        );
+        expect(metadata.displayOrder(names), [
+          '0002.mp4',
+          '0003.jpg',
+          '0001.jpg',
+          '0004.png',
+        ]);
+        expect(metadata.coverFor(names), '0001.jpg');
+        final copy = AlbumCaptions.parse(
+          'trip',
+          metadata.withCaption('0003.jpg', 'Sunrise').encode(),
+        );
+        expect(copy.cover, '0001.jpg');
+        expect(copy.order, ['0002.mp4', '0003.jpg', 'gone.jpg']);
+        expect(copy.extras, isEmpty);
+      },
+    );
+
+    test(
+      'a missing or non-image cover falls back to the first ordered photo',
+      () {
+        for (final cover in ['0002.mp4', 'gone.jpg', 42, false, null]) {
+          final metadata = AlbumCaptions.parse(
+            'trip',
+            jsonEncode({
+              'order': ['0002.mp4', '0003.jpg'],
+              'cover': cover,
+            }),
+          );
+          expect(metadata.coverFor(names), '0003.jpg');
+          expect(metadata.coverFor(['0002.mp4']), isNull);
+        }
+        final malformed = AlbumCaptions.parse(
+          'trip',
+          '{"order":42,"summary":"Trip"}',
+        );
+        expect(malformed.summary, 'Trip');
+        expect(malformed.coverFor(names), '0001.jpg');
+      },
+    );
+
+    test(
+      'deleting a cover clears references and retains the rest of the order',
+      () {
+        final layout = AlbumCaptions.empty('trip')
+            .withOrder(names)
+            .withCover('0004.png')
+            .withCaption('0004.png', 'Old cover')
+            .withoutFiles(['0004.png']);
+        expect(layout.order, names.take(3));
+        expect(layout.cover, isNull);
+        expect(layout.items, isEmpty);
+        expect(layout.coverFor(names.take(3)), '0003.jpg');
+        expect(jsonDecode(layout.encode()), isNot(contains('cover')));
+      },
+    );
+  });
+
   group('encoding', () {
     test('emits exactly one line per item', () {
       // This is the property git's line-based merge depends on: two devices
@@ -83,14 +163,8 @@ void main() {
           .withCaption('0001.jpg', 'a')
           .withCaption('0002.jpg', 'b');
       final body = captions.encode();
-      expect(
-        body.indexOf('"0001.jpg"') < body.indexOf('"0002.jpg"'),
-        isTrue,
-      );
-      expect(
-        body.indexOf('"0002.jpg"') < body.indexOf('"0003.jpg"'),
-        isTrue,
-      );
+      expect(body.indexOf('"0001.jpg"') < body.indexOf('"0002.jpg"'), isTrue);
+      expect(body.indexOf('"0002.jpg"') < body.indexOf('"0003.jpg"'), isTrue);
     });
 
     test('preserves top-level keys a human added', () {
@@ -177,7 +251,9 @@ void main() {
 
     test('trims stored captions', () {
       expect(
-        AlbumCaptions.empty('trip').withCaption('a.jpg', '  hi  ').captionFor('a.jpg'),
+        AlbumCaptions.empty(
+          'trip',
+        ).withCaption('a.jpg', '  hi  ').captionFor('a.jpg'),
         'hi',
       );
     });
@@ -216,18 +292,18 @@ void main() {
     });
 
     test('writing to a filename clobbers any stale entry under that key', () {
-      final captions = AlbumCaptions.empty(
-        'trip',
-      ).withCaption('0003.jpg', 'the old photo').withCaption('0003.jpg', 'the new one');
+      final captions = AlbumCaptions.empty('trip')
+          .withCaption('0003.jpg', 'the old photo')
+          .withCaption('0003.jpg', 'the new one');
       expect(captions.captionFor('0003.jpg'), 'the new one');
     });
   });
 
   group('renaming', () {
-    test('follows a file to its new name, as a cover swap does', () {
-      final captions = AlbumCaptions.empty('trip')
-          .withCaption('0004.jpg', 'the good one')
-          .renamed('0004.jpg', '0.jpg');
+    test('keeps the caption when a file is renamed', () {
+      final captions = AlbumCaptions.empty(
+        'trip',
+      ).withCaption('0004.jpg', 'the good one').renamed('0004.jpg', '0.jpg');
       expect(captions.captionFor('0.jpg'), 'the good one');
       expect(captions.items.containsKey('0004.jpg'), isFalse);
     });

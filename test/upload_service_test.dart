@@ -29,6 +29,7 @@ class _FakeGit implements GitDataService {
   int updateRefCalls = 0;
   int createBlobCalls = 0;
   List<TreeEntry> committedEntries = const [];
+
   /// Decoded text of every blob written, so a test can assert on what the
   /// captions sidecar actually says rather than only that one was written.
   List<String> writtenBlobs = [];
@@ -65,7 +66,7 @@ class _FakeGit implements GitDataService {
   }) async {
     createBlobCalls++;
     writtenBlobs.add(utf8.decode(bytes, allowMalformed: true));
-    return 'sidecar-blob-$createBlobCalls';
+    return gitBlobSha(bytes);
   }
 
   @override
@@ -202,6 +203,8 @@ void main() {
       media: media,
       cache: _StubCache(),
     );
+    await File('${root.path}/film.MOV').writeAsBytes([1]);
+    await File('${root.path}/pic.jpeg').writeAsBytes([2]);
     final job = await uploader.enqueue(
       config: config,
       assets: [
@@ -213,11 +216,19 @@ void main() {
     );
     final restored = queue.loadItems(job.batch.id);
     expect(restored.map((i) => i.isVideo), [true, false]);
-    final outcome = await uploader.run(queue.loadBatches().single, config: config);
+    final outcome = await uploader.run(
+      queue.loadBatches().single,
+      config: config,
+    );
     expect(outcome, isA<UploadCommitted>());
     expect(media.videoIds, ['${root.path}/film.MOV']);
-    expect(git.committedEntries.map((e) => e.path),
-      containsAllInOrder(['trip/0001.mp4', 'trip/0002.jpg']));
+    expect(
+      git.committedEntries.map((e) => e.path),
+      containsAllInOrder([
+        'trip/video-${gitBlobSha(Uint8List.fromList([1])).substring(0, 16)}.mp4',
+        'trip/photo-${gitBlobSha(Uint8List.fromList([2])).substring(0, 16)}.jpg',
+      ]),
+    );
   });
 
   test('a batch whose blobs are already in the tree commits nothing', () async {
@@ -285,10 +296,11 @@ void main() {
     final outcome = await service.run(batch, config: config);
 
     expect(outcome, isA<UploadCommitted>());
-    final media = git.committedEntries
-        .map((e) => e.path)
-        .where((path) => !path.endsWith('.json'))
-        .toList();
+    final media =
+        git.committedEntries
+            .map((e) => e.path)
+            .where((path) => !path.endsWith('.json'))
+            .toList();
     expect(media, [
       'korea_social_life/0001.jpg',
       'korea_social_life/0002.jpg',
@@ -320,17 +332,15 @@ void main() {
 
     await service.run(batch, config: config);
 
-    final media = git.committedEntries
-        .map((e) => e.path)
-        .where((path) => !path.endsWith('.json'))
-        .toList();
+    final media =
+        git.committedEntries
+            .map((e) => e.path)
+            .where((path) => !path.endsWith('.json'))
+            .toList();
     // Continues past BOTH existing numbers, even though one is a .mp4 - the
     // number space is shared across extensions, so checking filenames rather
     // than numbers would have handed out 0002.jpg beside the existing 0002.mp4.
-    expect(media, [
-      'korea_social_life/0003.jpg',
-      'korea_social_life/0004.jpg',
-    ]);
+    expect(media, ['korea_social_life/0003.jpg', 'korea_social_life/0004.jpg']);
   });
 
   group('summary and note', () {
@@ -380,6 +390,364 @@ void main() {
     });
   });
 
+  group('album drafts', () {
+    late List<String> finished;
+    late bool failCleanup;
+
+    setUp(() {
+      finished = [];
+      failCleanup = false;
+      service = UploadService(
+        git: git,
+        commits: CommitService(git: git),
+        queue: queue,
+        media: _RecordingMedia(),
+        cache: _StubCache(),
+        onDraftPublished: (id) async {
+          expect(queue.loadBatches().single.landedSha, isNotNull);
+          if (failCleanup) throw StateError('storage unavailable');
+          finished.add(id);
+        },
+      );
+      git.nodes = [
+        blob('trip/0001.jpg', 'old-photo'),
+        blob('trip/0002.mp4', 'old-video'),
+        blob('trip/album.json', 'old-metadata'),
+        blob('trip/album.md', 'old-note'),
+      ];
+      git.blobText = jsonEncode({
+        'next': 11,
+        'summary': 'Old title',
+        'credits': 'Kay',
+        'items': {
+          '0001.jpg': {'caption': 'Original', 'credit': 'P'},
+          '0002.mp4': 'Clip',
+        },
+      });
+    });
+
+    test(
+      'one queued commit updates layout, captions and text after a filename collision',
+      () async {
+        const shared = '/private/images/hike notes.jpg';
+        const local = '197997';
+        final job = await service.enqueue(
+          config: config,
+          albumFolder: 'trip',
+          draftId: 'draft-one',
+          assets: [fileAsset(shared), fileAsset(local)],
+          preset: QualityPreset.medium,
+          order: [local, '0002.mp4', shared, '0001.jpg', local, 'missing.jpg'],
+          coverAssetId: local,
+          existingCaptions: const {'0001.jpg': 'New caption', '0002.mp4': ''},
+          captions: const {shared: 'Day 1', local: 'Day 2'},
+          summary: 'New summary',
+          note: 'New note',
+        );
+        expect(job.items.first.sourceAssetId, shared);
+        for (final item in job.items) {
+          await queue.putItem(
+            item.copyWith(
+              state: UploadItemState.blobCreated,
+              blobSha:
+                  item.sourceAssetId == shared
+                      ? '1234567890abcdefabcdef001122334455667788'
+                      : 'fedcba0987654321abcdef001122334455667788',
+            ),
+          );
+        }
+        // Later uploads may already have landed when the drain begins.
+        git.nodes.add(blob('trip/0012.mp4', 'another-clip'));
+        git.nodes.add(blob('trip/photo-1234567890abcdef.jpg', 'collision'));
+        final restored = queue.loadBatches().single;
+        expect(restored.copyWith(attempts: 1).order, job.batch.order);
+        final result = await service.run(restored, config: config);
+        expect(result, isA<UploadCommitted>());
+        expect(git.createCommitCalls, 1);
+        expect(git.committedEntries.map((e) => e.path), [
+          'trip/photo-1234567890abcdefabcdef00.jpg',
+          'trip/photo-fedcba0987654321.jpg',
+          'trip/album.md',
+          'trip/album.json',
+        ]);
+        expect(git.writtenBlobs.first, 'New note\n');
+        final sidecar = jsonDecode(git.writtenBlobs.last) as Map;
+        expect(sidecar['order'], [
+          'photo-fedcba0987654321.jpg',
+          '0002.mp4',
+          'photo-1234567890abcdefabcdef00.jpg',
+          '0001.jpg',
+          '0012.mp4',
+          'photo-1234567890abcdef.jpg',
+        ]);
+        expect(sidecar['cover'], 'photo-fedcba0987654321.jpg');
+        expect(sidecar['items'], {
+          '0001.jpg': {'caption': 'New caption', 'credit': 'P'},
+          'photo-1234567890abcdefabcdef00.jpg': 'Day 1',
+          'photo-fedcba0987654321.jpg': 'Day 2',
+        });
+        expect(sidecar['credits'], 'Kay');
+        expect(sidecar['summary'], 'New summary');
+        expect(sidecar['next'], 11);
+        expect(git.writtenBlobs.last, isNot(contains('/private/')));
+        expect(finished, ['draft-one']);
+        expect(queue.loadBatches(), isEmpty);
+      },
+    );
+
+    test(
+      'an identical photo reuses its old URL and caption, videos are named once',
+      () async {
+        const movieSha = 'ee50b48f94dbe918c96d0b5580281fa68ea0109b';
+        const movie = 'video-ee50b48f94dbe918.mp4';
+        final job = await service.enqueue(
+          config: config,
+          albumFolder: 'trip',
+          draftId: 'repeat',
+          assets: [
+            fileAsset('/film.mov'),
+            fileAsset('/film-copy.mp4'),
+            fileAsset('/pic.jpg'),
+          ],
+          preset: QualityPreset.medium,
+          order: [
+            '/film.mov',
+            '/pic.jpg',
+            '0002.mp4',
+            '/film-copy.mp4',
+            '0001.jpg',
+          ],
+          coverAssetId: '/pic.jpg',
+          captions: const {'/film.mov': 'Shared clip', '/pic.jpg': '   '},
+        );
+        for (final item in job.items) {
+          await queue.putItem(
+            item.copyWith(
+              state: UploadItemState.blobCreated,
+              blobSha: item.isVideo ? movieSha : 'old-photo',
+            ),
+          );
+        }
+        final result = await service.run(job.batch, config: config);
+        expect((result as UploadCommitted).itemCount, 1);
+        expect(git.committedEntries.map((e) => e.path), [
+          'trip/$movie',
+          'trip/album.json',
+        ]);
+        final sidecar = jsonDecode(git.writtenBlobs.single) as Map;
+        expect(sidecar['order'], [movie, '0001.jpg', '0002.mp4']);
+        expect(sidecar['cover'], '0001.jpg');
+        expect(sidecar['items'][movie], 'Shared clip');
+        expect(sidecar['items']['0001.jpg'], {
+          'caption': 'Original',
+          'credit': 'P',
+        });
+        expect(finished, ['repeat']);
+      },
+    );
+
+    test(
+      'two new photos with a shared prefix get separate content names and positions',
+      () async {
+        final job = await service.enqueue(
+          config: config,
+          albumFolder: 'empty',
+          isNewAlbum: true,
+          draftId: 'new',
+          assets: [fileAsset('/a.jpg'), fileAsset('/b.jpg')],
+          preset: QualityPreset.medium,
+          order: ['/b.jpg', '/a.jpg'],
+          coverAssetId: '/a.jpg',
+        );
+        const start = '0123456789012345';
+        await queue.putItem(
+          job.items.first.copyWith(
+            state: UploadItemState.blobCreated,
+            blobSha: '${start}111111111111111111111111',
+          ),
+        );
+        await queue.putItem(
+          job.items.last.copyWith(
+            state: UploadItemState.blobCreated,
+            blobSha: '${start}222222222222222222222222',
+          ),
+        );
+        expect(
+          await service.run(job.batch, config: config),
+          isA<UploadCommitted>(),
+        );
+        final sidecar = jsonDecode(git.writtenBlobs.single) as Map;
+        expect(sidecar['order'], [
+          'photo-${start}22222222.jpg',
+          'photo-$start.jpg',
+        ]);
+        expect(sidecar['cover'], 'photo-$start.jpg');
+        expect(git.committedEntries.map((e) => e.path), [
+          'empty/photo-$start.jpg',
+          'empty/photo-${start}22222222.jpg',
+          'empty/album.json',
+        ]);
+      },
+    );
+
+    Future<UploadBatch> editOnly() async {
+      await service.enqueue(
+        config: config,
+        albumFolder: 'trip',
+        draftId: 'draft-two',
+        assets: [],
+        preset: QualityPreset.medium,
+        order: ['0002.mp4', '0001.jpg'],
+        coverFileName: '0001.jpg',
+        existingCaptions: const {'0002.mp4': 'Updated'},
+        summary: '',
+        note: '',
+      );
+      return queue.loadBatches().single;
+    }
+
+    test(
+      'metadata-only edit can clear summary and note, keeping high water mark',
+      () async {
+        final batch = await editOnly();
+        expect(batch.metadataOnly, isTrue);
+        final result =
+            await service.run(batch, config: config) as UploadCommitted;
+        expect(result.itemCount, 0);
+        expect(git.committedEntries.map((e) => e.path), [
+          'trip/album.md',
+          'trip/album.json',
+        ]);
+        expect(git.committedEntries.first.sha, isNull);
+        final data = jsonDecode(git.writtenBlobs.single) as Map;
+        expect(data['next'], 11);
+        expect(data['order'], ['0002.mp4', '0001.jpg']);
+        expect(data['cover'], '0001.jpg');
+        expect(data['items']['0002.mp4'], 'Updated');
+        expect(data, isNot(contains('summary')));
+        expect(finished, ['draft-two']);
+      },
+    );
+
+    test(
+      'a landed draft replays cleanup only, never the metadata write',
+      () async {
+        final batch = await editOnly();
+        failCleanup = true;
+        expect(await service.run(batch, config: config), isA<UploadFailed>());
+        expect(git.createCommitCalls, 1);
+        expect(finished, isEmpty);
+        final retry = queue.loadBatches().single;
+        expect(retry.landedSha, 'new-commit');
+        expect(retry.landedCount, 0);
+        failCleanup = false;
+        expect(
+          await service.run(retry, config: config),
+          isA<UploadCommitted>(),
+        );
+        expect(git.createCommitCalls, 1);
+        expect(finished, ['draft-two']);
+        expect(queue.loadJobs(), isEmpty);
+      },
+    );
+
+    test(
+      'lost push response resolves asset references to published names, no second commit',
+      () async {
+        const local = '/camera/photo.jpg';
+        final job = await service.enqueue(
+          config: config,
+          albumFolder: 'trip',
+          draftId: 'draft-three',
+          assets: [fileAsset(local)],
+          preset: QualityPreset.medium,
+          order: ['0002.mp4', local, '0001.jpg'],
+          coverAssetId: local,
+          captions: const {local: 'Second'},
+        );
+        await queue.putItem(
+          job.items.single.copyWith(
+            state: UploadItemState.blobCreated,
+            blobSha: 'new-photo',
+          ),
+        );
+        git.nodes.add(blob('trip/0011.jpg', 'new-photo'));
+        git.blobText = jsonEncode({
+          'next': 12,
+          'cover': '0011.jpg',
+          'order': ['0002.mp4', '0011.jpg', '0001.jpg'],
+          'items': {'0011.jpg': 'Second'},
+          'updated': 'yesterday',
+        });
+        expect(
+          await service.run(job.batch, config: config),
+          isA<UploadCommitted>(),
+        );
+        expect(git.createCommitCalls, 0);
+        expect(git.createBlobCalls, 0);
+        expect(finished, ['draft-three']);
+      },
+    );
+
+    test(
+      'missing media blocks the entire draft, even with a prepared photo',
+      () async {
+        final job = await service.enqueue(
+          config: config,
+          albumFolder: 'trip',
+          draftId: 'incomplete',
+          assets: [
+            fileAsset('/taken.jpg'),
+            fileAsset('${root.path}/missing.jpg'),
+          ],
+          preset: QualityPreset.medium,
+          order: ['0002.mp4', '/taken.jpg', '0001.jpg'],
+        );
+        await queue.putItem(
+          job.items.first.copyWith(
+            state: UploadItemState.blobCreated,
+            blobSha: 'new-photo',
+          ),
+        );
+        expect(
+          await service.run(job.batch, config: config),
+          isA<UploadFailed>(),
+        );
+        expect(queue.loadBatches().single.state, UploadBatchState.failed);
+        expect(
+          queue.loadItems(job.batch.id).last.state,
+          UploadItemState.pending,
+        );
+        expect(git.createCommitCalls, 0);
+        expect(finished, isEmpty);
+        await items.delete(job.items.last.id);
+        expect(
+          await service.run(job.batch, config: config),
+          isA<UploadFailed>(),
+        );
+        expect(git.createCommitCalls, 0);
+        expect(finished, isEmpty);
+      },
+    );
+
+    test(
+      'an unreadable sidecar or cancellation never consumes the draft',
+      () async {
+        final batch = await editOnly();
+        git.blobText = '{broken';
+        expect(await service.run(batch, config: config), isA<UploadFailed>());
+        expect(queue.loadBatches(), isNotEmpty);
+        expect(finished, isEmpty);
+        expect(
+          await service.run(batch, config: config, isCancelled: () => true),
+          isA<UploadDeferred>(),
+        );
+        expect(git.createCommitCalls, 0);
+        expect(finished, isEmpty);
+      },
+    );
+  });
+
   test('a batch with nothing preparable burns an attempt', () async {
     final batch = batchFor('cycling_trip');
     await queue.putJob(batch, [
@@ -425,7 +793,7 @@ class _RecordingMedia extends MediaPipelineService {
   }) async => _stage(targetPath, false);
 
   ProcessedMedia _stage(String path, bool video) => ProcessedMedia(
-    file: File(path)..writeAsBytesSync([1]),
+    file: File(path)..writeAsBytesSync([video ? 1 : 2]),
     bytes: 1,
     sourceBytes: 1,
     isVideo: video,

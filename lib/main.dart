@@ -8,12 +8,13 @@ import 'core/models/album.dart';
 import 'core/models/app_config.dart';
 import 'core/models/media_item.dart';
 import 'core/platform.dart';
+import 'core/services/draft_store.dart';
 import 'core/providers/theme_provider.dart';
 import 'core/theme/app_theme.dart';
 import 'features/auth/presentation/auth_wrapper.dart';
 import 'features/uploads/widgets/upload_tray.dart';
 
-Future<void> main() async {
+Future<void> initializeStorage() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   Hive.init((await appDataDir()).path); // == initFlutter() on Android
@@ -37,7 +38,11 @@ Future<void> main() async {
   // Caption edits staged but not yet committed, so closing the app with
   // unsaved captions keeps them.
   await Hive.openBox<Map>('pending_captions');
+  await Hive.openBox<Map>(draftBoxName);
+}
 
+Future<void> main() async {
+  await initializeStorage();
   runApp(const ProviderScope(child: GlickrApp()));
 }
 
@@ -59,9 +64,10 @@ class GlickrApp extends ConsumerWidget {
       themeMode: themeMode,
       builder: (context, child) {
         final scheme = Theme.of(context).colorScheme;
-        final iconBrightness = scheme.brightness == Brightness.dark
-            ? Brightness.light
-            : Brightness.dark;
+        final iconBrightness =
+            scheme.brightness == Brightness.dark
+                ? Brightness.light
+                : Brightness.dark;
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,

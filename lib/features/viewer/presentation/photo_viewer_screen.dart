@@ -36,8 +36,7 @@ enum _ViewerAction { details, share, setCover, delete }
 /// Full-screen viewer for one album, opened from the album grid.
 ///
 /// Pages over [Album.allInDisplayOrder] - the cover included - so the index the
-/// grid passes in lines up with what it shows. Anything that reorders the album
-/// (setting a new cover renames files) reorders both the same way.
+/// grid passes in lines up with what it shows.
 class PhotoViewerScreen extends ConsumerStatefulWidget {
   final Album album;
   final int initialIndex;
@@ -488,17 +487,11 @@ class _PhotoViewerScreenState extends ConsumerState<PhotoViewerScreen>
   }
 
   Future<void> _setCover(Album album, MediaItem item) async {
-    // Staged captions follow the two filenames the commit swaps - done inside
-    // the action, not here, so no screen can be the one that forgets.
     final ok = await _run(
       () => ref.read(albumActionsProvider.notifier).setCover(album, item),
     );
     if (!ok || !mounted) return;
 
-    // The commit renames the chosen file to 0.<ext>, which puts it first in
-    // display order - follow it, so the user keeps looking at the photo they
-    // just acted on instead of whatever slid into this slot.
-    _jumpTo(0);
     _snack("That's the album cover now.");
   }
 

@@ -114,9 +114,8 @@ class GalleryNotifier extends _$GalleryNotifier {
       }
 
       final buckets = await PhotoManager.getAssetPathList(
-        // Both kinds in one query, so a mixed selection keeps the order the
-        // user tapped them in - which is what decides filenames, and therefore
-        // the order the website shows.
+        // Keep photos and videos together. Tap order sets the initial order
+        // in the draft, where the user can rearrange them before publishing.
         type: RequestType.common,
         hasAll: true,
         filterOption: FilterOptionGroup(

@@ -329,8 +329,12 @@ class _UploadTrayState extends ConsumerState<UploadTray> {
         tint: scheme.error,
         icon: Icons.error_outline_rounded,
         title:
-            count == 1 ? "1 item didn't upload" : "$count items didn't upload",
-        detail: 'Open to see which ones',
+            count == 0
+                ? 'Couldn’t publish the album edits'
+                : count == 1
+                ? "1 item didn't upload"
+                : "$count items didn't upload",
+        detail: 'Open for details',
         actionLabel: 'Retry',
         onAction:
             () => ref.read(uploadQueueNotifierProvider.notifier).retryAll(),
@@ -346,8 +350,10 @@ class _UploadTrayState extends ConsumerState<UploadTray> {
         tint: appColors.success,
         icon: Icons.check_circle_rounded,
         title:
-            'Added ${n == 1 ? '1 item' : '$n items'} to '
-            '${albumTitle(completed)}',
+            n == 0
+                ? 'Updated ${albumTitle(completed)}'
+                : 'Added ${n == 1 ? '1 item' : '$n items'} to '
+                    '${albumTitle(completed)}',
         detail:
             skipped == 0
                 ? null
@@ -398,12 +404,17 @@ class _UploadTrayState extends ConsumerState<UploadTray> {
   String? _milestone(UploadQueueState? previous, UploadQueueState next) {
     if (next.completedFolder != null && previous?.completedFolder == null) {
       final n = next.completedCount;
+      if (n == 0) return 'Updated ${albumTitle(next.completedFolder!)}';
       return 'Added ${n == 1 ? '1 item' : '$n items'} to '
           '${albumTitle(next.completedFolder!)}';
     }
     if (next.hasFailures && !(previous?.hasFailures ?? false)) {
       final count = _failedItemCount(next);
-      return count == 1 ? "1 item didn't upload" : "$count items didn't upload";
+      return count == 0
+          ? 'Couldn’t publish the album edits'
+          : count == 1
+          ? "1 item didn't upload"
+          : "$count items didn't upload";
     }
     final waiting = next.waitingReason;
     if (waiting != null && waiting != previous?.waitingReason) {

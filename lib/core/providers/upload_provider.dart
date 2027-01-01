@@ -45,6 +45,7 @@ class UploadQueueState {
 
   bool get isBusy => activeBatchId != null;
   bool get hasWork => jobs.isNotEmpty;
+  bool containsDraft(String id) => jobs.any((job) => job.batch.draftId == id);
   bool get isWaiting => waitingReason != null;
 
   bool get hasFailures =>
@@ -70,12 +71,13 @@ class UploadQueueState {
       jobs: jobs ?? this.jobs,
       activeBatchId: clearActive ? null : (activeBatchId ?? this.activeBatchId),
       progress: clearActive ? null : (progress ?? this.progress),
-      waitingReason: clearWaiting ? null : (waitingReason ?? this.waitingReason),
+      waitingReason:
+          clearWaiting ? null : (waitingReason ?? this.waitingReason),
       retryAfter: clearWaiting ? null : (retryAfter ?? this.retryAfter),
-      completedFolder: clearCompleted
-          ? null
-          : (completedFolder ?? this.completedFolder),
-      completedCount: clearCompleted ? 0 : (completedCount ?? this.completedCount),
+      completedFolder:
+          clearCompleted ? null : (completedFolder ?? this.completedFolder),
+      completedCount:
+          clearCompleted ? 0 : (completedCount ?? this.completedCount),
       skippedCount: clearCompleted ? 0 : (skippedCount ?? this.skippedCount),
     );
   }
@@ -219,24 +221,25 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
         if (_cancelRequested || generation != _generation) break;
         _reload();
 
-        final next = state.jobs
-            .map((j) => j.batch)
-            .where(
-              (b) =>
-                  !attempted.contains(b.id) &&
-                  b.state != UploadBatchState.done &&
-                  // An auto drain leaves failed batches alone; only an
-                  // explicit retry (manual) picks them back up.
-                  (manual || b.state != UploadBatchState.failed),
-            )
-            .firstOrNull;
+        final next =
+            state.jobs
+                .map((j) => j.batch)
+                .where(
+                  (b) =>
+                      !attempted.contains(b.id) &&
+                      b.state != UploadBatchState.done &&
+                      // An auto drain leaves failed batches alone; only an
+                      // explicit retry (manual) picks them back up.
+                      (manual || b.state != UploadBatchState.failed),
+                )
+                .firstOrNull;
         if (next == null) break;
         attempted.add(next.id);
 
         // Enforced per drain rather than at enqueue time: the user can queue
         // on Wi-Fi and walk out of range, and this is the point where the
         // bytes would actually be spent.
-        if (await _blockedByWifiOnly(config)) {
+        if (next.landedSha == null && await _blockedByWifiOnly(config)) {
           state = state.copyWith(
             waitingReason: 'Waiting for Wi-Fi',
             clearActive: true,

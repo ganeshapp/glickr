@@ -117,35 +117,6 @@ class PendingCaptionsNotifier extends _$PendingCaptionsNotifier {
     await _write(folder, next);
   }
 
-  /// Follow a cover change, which swaps two filenames.
-  ///
-  /// The commit swaps the two files' COMMITTED captions along with them,
-  /// because a caption describes a picture rather than a filename. A staged
-  /// edit has to travel the same way, or unsaved typing would silently end up
-  /// on the other photo the next time the user presses Save.
-  Future<void> swapFiles(String folder, String a, String b) async {
-    final current = forAlbum(folder);
-    final hasA = current.containsKey(a);
-    final hasB = current.containsKey(b);
-    if (!hasA && !hasB) return;
-
-    final next = Map<String, String?>.from(current);
-    // Read both before writing either: they are each other's new value.
-    final stagedA = current[a];
-    final stagedB = current[b];
-    if (hasB) {
-      next[a] = stagedB;
-    } else {
-      next.remove(a);
-    }
-    if (hasA) {
-      next[b] = stagedA;
-    } else {
-      next.remove(b);
-    }
-    await _write(folder, next);
-  }
-
   Future<void> _write(String folder, Map<String, String?> entries) async {
     final box = ref.read(pendingCaptionsBoxProvider);
     if (entries.isEmpty) {

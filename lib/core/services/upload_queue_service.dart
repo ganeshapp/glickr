@@ -67,7 +67,7 @@ class UploadQueueService {
         // Skip.
       }
     }
-    // Filename order is upload order is the order the site displays.
+    // Order of allocation only. A draft stores its gallery order separately.
     out.sort((a, b) => a.targetName.compareTo(b.targetName));
     return out;
   }
@@ -85,9 +85,8 @@ class UploadQueueService {
 
   /// Write a batch and all its items in one go.
   ///
-  /// Called BEFORE any network work so the number range the batch claimed is
-  /// crash-safe, and so a second batch started in the same session cannot
-  /// claim the same numbers.
+  /// Persist the media records first so a queued batch is never visible
+  /// before its source items can be looked up.
   Future<void> putJob(UploadBatch batch, List<UploadItem> items) async {
     await _items.putAll({for (final i in items) i.id: i.toMap()});
     await _batches.put(batch.id, batch.toMap());
@@ -105,29 +104,11 @@ class UploadQueueService {
         itemKeys.add(key);
       }
     }
-    await _items.deleteAll(itemKeys);
+    // Remove the job first. An interrupted cleanup must not leave a batch
+    // with no media looking like a pending metadata edit.
     await _batches.delete(batchId);
+    await _items.deleteAll(itemKeys);
     await _deleteStaging(batchId);
-  }
-
-  /// Every number this device has already claimed for [folder] but not yet
-  /// committed.
-  ///
-  /// Consulted when allocating a new batch so two batches queued back to back
-  /// cannot both start at the same number.
-  int? reservedMaxFor(String folder) {
-    int? max;
-    for (final batch in loadBatches()) {
-      if (batch.albumFolder != folder) continue;
-      if (batch.state == UploadBatchState.done) continue;
-      for (final item in loadItems(batch.id)) {
-        final stem = p.basenameWithoutExtension(item.targetName);
-        final n = int.tryParse(stem);
-        if (n == null) continue;
-        if (max == null || n > max) max = n;
-      }
-    }
-    return max;
   }
 
   /// Drop everything.

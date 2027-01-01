@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:glickr/core/services/desktop_media.dart';
 import 'package:glickr/core/services/mp4_metadata.dart';
 
 /// An ISO BMFF box: 32-bit size, four-character type, body - or, with [wide],
@@ -42,6 +43,32 @@ void main() {
 
   for (final version in [0, 1]) {
     test(
+      'version $version reads UTC creation time independently of duration',
+      () async {
+        final recorded = DateTime.utc(version == 0 ? 2025 : 2042, 8, 14, 12, 5);
+        final seconds = recorded.difference(DateTime.utc(1904)).inSeconds;
+        final header = ByteData(32)..setUint8(0, version);
+        if (version == 0) {
+          header.setUint32(4, seconds);
+        } else {
+          header.setUint64(4, seconds);
+        }
+        final movie = File(
+          p.join(file.parent.path, version == 0 ? 'a.MOV' : 'b.mp4'),
+        );
+        movie.writeAsBytesSync([
+          ...mdat,
+          ...box('moov', [
+            box('mvhd', [header.buffer.asUint8List()]),
+          ], wide: true),
+        ]);
+        final asset = await readFileAsset(movie.path);
+        expect(asset.createDateSecond, recorded.millisecondsSinceEpoch ~/ 1000);
+        expect(asset.duration, 0);
+      },
+    );
+
+    test(
       'reads version $version movie duration following media data',
       () async {
         final header = ByteData(32)..setUint8(0, version);
@@ -59,6 +86,7 @@ void main() {
           ]),
         ]);
         expect(await movieDuration(file), const Duration(milliseconds: 2500));
+        expect((await movieHeader(file)).created, isNull);
       },
     );
   }

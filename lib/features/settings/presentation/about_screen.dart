@@ -14,12 +14,7 @@ const String _issuesUrl = '$_repoUrl/issues';
 const String _privacyUrl = '$_repoUrl/blob/main/PRIVACY.md';
 const String _creatorUrl = 'https://www.gapp.in';
 
-/// The colophon: what glickr is, why it exists, the folder convention it
-/// writes, the things it cannot do, and who made it.
-///
-/// The limitations list is deliberately long and unhedged. Every entry on it is
-/// something a user would otherwise discover from their own website being
-/// wrong, which is a much worse place to learn it.
+/// In-app guide to drafts, publication and the album folder format.
 class AboutScreen extends StatelessWidget {
   const AboutScreen({super.key});
 
@@ -40,32 +35,29 @@ class AboutScreen extends StatelessWidget {
               title: 'What it is',
               children: [
                 _Paragraph(
-                  'glickr manages photo albums stored as folders in a GitHub '
-                  'repo, so a Jekyll site can render them.',
-                ),
-                _Paragraph(
-                  "Your photos stay in your own repo - glickr writes to it "
-                  "through GitHub's API, so your device never has to clone "
-                  'anything.',
+                  'Collect photos and videos, arrange an album and publish it '
+                  'to your own site. glickr writes ordinary files to GitHub '
+                  'without cloning the repository on your device.',
                 ),
               ],
             ),
             SizedBox(height: 16),
 
             _Section(
-              icon: Icons.lightbulb_outline_rounded,
-              title: 'Why it exists',
+              icon: Icons.inbox_outlined,
+              title: 'Collect now, publish later',
               children: [
                 _Paragraph(
-                  'Putting an album on your own site normally means getting the '
-                  'photos onto a laptop, resizing them, stripping the location '
-                  'data, numbering them by hand and pushing a commit. That is '
-                  'enough steps that the album never gets posted.',
+                  'Sign in with GitHub and choose your public repository and '
+                  'album folder. On Android, pick media here or share it to '
+                  'glickr from another app. On desktop, choose files, select '
+                  'a folder or drop photos and videos into glickr.',
                 ),
                 _Paragraph(
-                  'glickr does all of it from the device the photos are '
-                  'already on, and leaves the result as ordinary files you can '
-                  'edit without it.',
+                  'Choose an album or use Save for later to put the selection '
+                  'in your Inbox. Move the shots you want into an album when '
+                  'you’re ready. Drafts autosave on this device. Reopen them '
+                  'under Continue editing.',
                 ),
               ],
             ),
@@ -73,18 +65,24 @@ class AboutScreen extends StatelessWidget {
 
             _Section(
               icon: Icons.play_circle_outline_rounded,
-              title: 'How to use it',
+              title: 'Review and arrange',
               children: [
                 _Paragraph(
-                  'Sign in with GitHub, pick the repo your site builds from, '
-                  'and point glickr at the folder your albums live in.',
+                  'Review new media full screen. Use Compare to hold one shot '
+                  'in place while browsing others. Tap Leave out to skip an '
+                  'item when publishing and keep it in the draft for now.',
                 ),
                 _Paragraph(
-                  'Then create an album and pick photos - and, on Android, '
-                  'videos - in the order you want them. glickr resizes them, '
-                  'strips their EXIF, '
-                  'numbers them and commits the whole batch at once - your site '
-                  'rebuilds from that commit.',
+                  'Hold and drag one item or a group. You can also tap an '
+                  'item to move it, write a caption or choose a photo as the '
+                  'cover. Oldest first sorts dated imports and leaves published '
+                  'and undated items in place.',
+                ),
+                _Paragraph(
+                  'Use Edit album to change a published album without adding '
+                  'media. Tap Publish changes to send your edits and any new '
+                  'media together in one commit. The album list shows when '
+                  'the site goes live.',
                 ),
               ],
             ),
@@ -95,46 +93,26 @@ class AboutScreen extends StatelessWidget {
               title: 'How your albums are stored',
               children: [
                 _Paragraph(
-                  'One folder per album, exactly one level deep. Your site only '
-                  'looks at files directly inside an album folder, so nothing '
-                  'is ever nested any further.',
-                ),
-                _PathNote(
-                  path: '<album_folder>/0001.jpg',
-                  note:
-                      'Your photos and videos. glickr numbers them in a single '
-                      'sequence in the order you uploaded them, four digits '
-                      'wide, and your site sorts by filename.',
+                  'Each album has its own folder. New JPEG and MP4 filenames '
+                  'come from the prepared file contents. Reimporting an '
+                  'identical file in the same album reuses its existing URL.',
                 ),
                 _PathNote(
                   path: '<album_folder>/album.json',
                   note:
-                      'A one-line summary, shown on your album list and under '
-                      'the title. Per-item captions, keyed by filename, plus '
-                      'the highest number the album has ever used so a deleted '
-                      'photo can never hand its caption to a later one.',
+                      'The summary, captions, display order and cover photo. '
+                      'Your site generator needs to read these fields to '
+                      'show the same layout.',
                 ),
                 _PathNote(
                   path: '<album_folder>/album.md',
-                  note:
-                      'An optional longer note, in markdown, shown only on the '
-                      'album page above the photos.',
+                  note: 'An optional longer note in Markdown.',
                 ),
                 _Paragraph(
-                  'There is no separate cover file. The cover is simply the '
-                  'first image in the folder, so "Set as cover" swaps that '
-                  'photo with the current first one - two files change and '
-                  'every other photo keeps its URL.',
-                ),
-                _Paragraph(
-                  'Caption edits are staged on this device and committed '
-                  'together when you save, so captioning a whole album is one '
-                  'commit rather than one per photo.',
-                ),
-                _Paragraph(
-                  'None of that is a glickr format - it is just what your site '
-                  'already reads. You can edit any of it by hand, and glickr '
-                  'picks up the change the next time it syncs.',
+                  'Older albums use filename order and the first photo as '
+                  'cover. Unlisted files appear at the end. The cover '
+                  'stays in the gallery. Rearranging items or changing the '
+                  'cover keeps existing media URLs intact.',
                 ),
               ],
             ),
@@ -142,46 +120,22 @@ class AboutScreen extends StatelessWidget {
 
             _Section(
               icon: Icons.warning_amber_rounded,
-              title: 'Limitations',
+              title: 'Before publishing',
               children: [
-                _Bullet(
-                  'On macOS and Linux, choose a folder or drop MP4, MOV or M4V '
-                  'videos. Linux needs FFmpeg for video uploads.',
+                _Paragraph(
+                  'Keep gallery originals and desktop files accessible until '
+                  'the upload finishes. Videos are limited to 40 MB each '
+                  'after conversion. Linux needs FFmpeg.',
                 ),
-                _Bullet(
-                  'Album repos have to be public. Media is fetched straight '
-                  "from raw.githubusercontent.com, which won't serve a private "
-                  'repo without a token - so anything you upload is readable by '
-                  'anyone with the link.',
+                _Paragraph(
+                  'The storage estimate counts current files. Your built site '
+                  'may differ in size. Deleting an album reduces current files '
+                  'but older versions can remain in Git history. Renaming an '
+                  'album changes its links.',
                 ),
-                _Bullet(
-                  "Photos appear in the order you uploaded them. There's no "
-                  'manual reordering, because your site sorts by filename.',
-                ),
-                _Bullet(
-                  'Adding photos to an album that has older, differently-named '
-                  'files will place the new ones first, not last.',
-                ),
-                _Bullet(
-                  'Renaming an album changes its web address and breaks old '
-                  'links.',
-                ),
-                _Bullet(
-                  'Videos are re-encoded to MP4 and capped at 40 MB each.',
-                ),
-                _Bullet(
-                  'Your whole repo has to stay under 1 GB, which is what GitHub '
-                  'Pages allows. Git keeps every version of every photo, so '
-                  'deleting an album does not give the space back.',
-                ),
-                _Bullet(
-                  'Captions are written to album.json, but showing them on your '
-                  'site needs a small plugin change.',
-                ),
-                _Bullet(
-                  "Keep glickr open while an upload is running. If it's "
-                  'interrupted it resumes on its own next time you open the '
-                  'app.',
+                _Paragraph(
+                  'If an upload is interrupted, reopen glickr to resume. '
+                  'A failed draft stays on this device for retry.',
                 ),
               ],
             ),
@@ -193,17 +147,21 @@ class AboutScreen extends StatelessWidget {
               actions: [_SectionAction('Read privacy policy', _privacyUrl)],
               children: [
                 _Paragraph(
-                  'Location and camera metadata are stripped from every photo '
-                  'and video before upload. Git history keeps whatever it is '
-                  'given forever, so this happens on the way out rather than '
-                  'being something to clean up later.',
+                  'Anyone can read your public repository. glickr removes '
+                  'photo EXIF and clears common location metadata in MP4 '
+                  'videos. Check the pictures, audio and captions for private '
+                  'details before you publish.',
                 ),
                 _Paragraph(
-                  'glickr talks only to github.com and '
-                  'raw.githubusercontent.com. There is no glickr server, no '
-                  'analytics and no account - your GitHub token stays in '
-                  "this device's secure storage (Android keystore, macOS "
-                  'keychain or Linux keyring).',
+                  'Android shares are copied into private app storage and can '
+                  'contain original metadata. Sign-out leaves drafts and the '
+                  'Inbox on this device. Discard private drafts and empty the '
+                  'Inbox before handing it to someone else.',
+                ),
+                _Paragraph(
+                  'glickr has no server or analytics. It uses GitHub for '
+                  'publishing and can check your public site for deployment '
+                  'status. Your token is stored in secure device storage.',
                 ),
               ],
             ),
@@ -217,12 +175,7 @@ class AboutScreen extends StatelessWidget {
                 _SectionAction('Report an issue', _issuesUrl),
               ],
               children: [
-                _Paragraph(
-                  'glickr is MIT-licensed and developed in the open. The album '
-                  "rules it follows are a port of the site's own generator, so "
-                  'if your site changes how it reads albums, you can change the '
-                  'app to match.',
-                ),
+                _Paragraph('glickr is MIT-licensed and developed in the open.'),
               ],
             ),
             SizedBox(height: 28),
@@ -433,40 +386,6 @@ class _PathNote extends StatelessWidget {
   }
 }
 
-class _Bullet extends StatelessWidget {
-  final String text;
-  const _Bullet(this.text);
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            // Nudged down onto the first line's baseline; a dot centred on the
-            // row floats above the text at these line heights.
-            padding: const EdgeInsets.only(top: 7, right: 10),
-            child: Container(
-              width: 4,
-              height: 4,
-              decoration: BoxDecoration(
-                color: context.colorScheme.primary,
-                shape: BoxShape.circle,
-              ),
-            ),
-          ),
-          Expanded(child: Text(text, style: context.textTheme.bodyMedium)),
-        ],
-      ),
-    );
-  }
-}
-
-/// Who made the app, and where to find them. Deliberately not derived from the
-/// signed-in GitHub account or the configured repo: this is authorship, not
-/// session state.
 class _CreatorCard extends StatelessWidget {
   const _CreatorCard();
 

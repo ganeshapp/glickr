@@ -82,15 +82,14 @@ void main() {
   test('the next sync after a failed fetch retries and heals', () async {
     final failing = _StubGit(_tree);
     final repo = AlbumRepository(git: failing);
-    final broken = (await repo.sync(
-      config,
-      cachedAlbums: [_cachedAlbum()],
-    )).albums;
+    final broken =
+        (await repo.sync(config, cachedAlbums: [_cachedAlbum()])).albums;
 
     final git = _StubGit(_tree)..blobs['SJ2'] = _newCaptions;
-    final healed = (await AlbumRepository(
-      git: git,
-    ).sync(config, cachedAlbums: broken)).albums.single;
+    final healed =
+        (await AlbumRepository(
+          git: git,
+        ).sync(config, cachedAlbums: broken)).albums.single;
 
     expect(git.fetched, ['SJ2']);
     expect(healed.items.single.caption, '6am start, rewritten');
@@ -112,9 +111,10 @@ void main() {
       captionsJson: '',
     );
 
-    final album = (await AlbumRepository(
-      git: git,
-    ).sync(config, cachedAlbums: [poisoned])).albums.single;
+    final album =
+        (await AlbumRepository(
+          git: git,
+        ).sync(config, cachedAlbums: [poisoned])).albums.single;
 
     expect(album.items.single.caption, '6am start, rewritten');
     expect(album.nextNumber, 14);
@@ -122,26 +122,62 @@ void main() {
 
   test('an unchanged folder costs no requests at all', () async {
     final git = _StubGit(_tree)..blobs['SJ2'] = _newCaptions;
-    final synced = (await AlbumRepository(
-      git: git,
-    ).sync(config, cachedAlbums: [_cachedAlbum()])).albums;
+    final synced =
+        (await AlbumRepository(
+          git: git,
+        ).sync(config, cachedAlbums: [_cachedAlbum()])).albums;
     git.fetched.clear();
 
-    final again = (await AlbumRepository(
-      git: git,
-    ).sync(config, cachedAlbums: synced)).albums.single;
+    final again =
+        (await AlbumRepository(
+          git: git,
+        ).sync(config, cachedAlbums: synced)).albums.single;
 
     expect(git.fetched, isEmpty);
     expect(again.items.single.caption, '6am start, rewritten');
   });
 
+  test(
+    'fresh and cached albums keep gallery order, captions and independent cover',
+    () async {
+      final git = _StubGit([
+          ..._tree,
+          const TreeNode(path: 'trip/0002.mp4', sha: 'B2', type: 'blob'),
+          const TreeNode(path: 'trip/0003.jpg', sha: 'B3', type: 'blob'),
+        ])
+        ..blobs['SJ2'] =
+            '{"order":["0002.mp4","0003.jpg"],"cover":"0001.jpg","items":{"0003.jpg":"sunrise"}}';
+      final repo = AlbumRepository(git: git);
+      final fresh = (await repo.sync(config)).albums.single;
+      final cached =
+          (await repo.sync(config, cachedAlbums: [fresh])).albums.single;
+      expect(git.fetched, ['SJ2']);
+      for (final album in [fresh, cached]) {
+        final names = ['0002.mp4', '0003.jpg', '0001.jpg'];
+        expect(album.items.map((i) => i.name), names);
+        expect(album.gallery.map((i) => i.name), names);
+        expect(album.allInDisplayOrder.map((i) => i.name), names);
+        expect(album.cover?.name, '0001.jpg');
+        expect(album.gallery[1].caption, 'sunrise');
+        expect(album.photoCount, 2);
+        expect(album.videoCount, 1);
+      }
+    },
+  );
+
   test('summary comes from album.json and the note from album.md', () async {
-    final git = _StubGit([
-      ..._tree,
-      const TreeNode(path: 'trip/album.md', sha: 'SM', type: 'blob', size: 30),
-    ])
-      ..blobs['SJ2'] = '{"summary":"Coast ride","items":{}}'
-      ..blobs['SM'] = '---\nlayout: x\n---\nWho came: everyone\n';
+    final git =
+        _StubGit([
+            ..._tree,
+            const TreeNode(
+              path: 'trip/album.md',
+              sha: 'SM',
+              type: 'blob',
+              size: 30,
+            ),
+          ])
+          ..blobs['SJ2'] = '{"summary":"Coast ride","items":{}}'
+          ..blobs['SM'] = '---\nlayout: x\n---\nWho came: everyone\n';
 
     final album = (await AlbumRepository(git: git).sync(config)).albums.single;
 

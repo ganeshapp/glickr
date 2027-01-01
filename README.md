@@ -6,100 +6,115 @@
 
 **albums, versioned.**
 
-An Android, macOS and Linux app for managing photo albums that live in a GitHub repo.
+Publish photo and video albums from Android, macOS or Linux to a GitHub repository.
 
 </div>
 
 ---
 
-glickr is a Flutter app for the case where your photo albums are just folders in a git repository -
-the layout a static site generator can render directly. You pick photos on your phone or your
-computer, glickr compresses them, converts them, names them, and writes them to your repo through
-GitHub's API. Your device never clones anything.
+glickr lets you collect photos and videos, arrange an album and publish it to your
+site in one Git commit. It uses GitHub’s API, so you can work from your phone or
+computer without cloning the repository.
 
-It was built for [gapp.in](https://gapp.in), whose albums live in `assets/albums` inside its Jekyll
-site repo, but it works with any repo that follows the same convention - and it will happily set one
-up for you.
+It was built for [gapp.in](https://gapp.in), which stores albums in
+`assets/albums` inside a Jekyll site. You can use a dedicated public repository
+or a folder in your own site repository.
 
-## What it does
+## Preparing an album
 
-- **Sign in with GitHub** via the OAuth Device Flow. No password ever reaches the app, and no
-  client secret ships in it.
-- **Browse your albums** offline-first. The grid renders from a local cache before any network call,
-  so opening the app is instant and works on a plane.
-- **Pick from your gallery** in an in-app grid that shows selection *order* - because that order
-  becomes the filenames, which is the order your website will display.
-- **Compress and convert** everything to JPEG or MP4 at Low / Medium / High. Photos lose their
-  EXIF (including GPS) on the way; videos lose the container metadata a phone writes the GPS fix
-  and camera details into.
-- **Upload as one commit**, resumable. Thirty photos is one commit, not thirty.
-- **Manage albums**: rename, re-cover, edit summaries, notes and captions, delete photos or whole
-  albums - each as a single atomic commit.
+1. **Collect.** Choose media in glickr or share photos and clips from an Android
+   app such as Google Photos. On desktop, pick files, choose a folder or drop
+   files into glickr. Start a new album, continue a draft, or add to a published
+   album. **Save for later** puts the selection in your local **Inbox**.
+2. **Review.** Open a photo or video full screen. Use **Compare** to hold one
+   shot in place while paging through the others. Mark new items **Keep** or
+   **Leave out**. From the Inbox, move a selection or all kept items to an album.
+3. **Arrange.** Hold and drag an item or group, or use **Move to position**.
+   **Oldest first** sorts dated imports while leaving published and undated
+   items in place. On desktop, the file’s modification time is the fallback
+   when the capture date is unavailable.
+4. **Finish.** Tap an item to write a caption or choose a photo as the cover.
+   Add a short summary and a longer Markdown note. To change an existing album
+   without adding media, open it and choose **Edit album**.
+5. **Publish.** Choose a quality preset for new media, then **Publish album** or
+   **Publish changes**. glickr prepares JPEG photos and MP4 videos locally.
+   Media and edits land together in one commit. If a file cannot be prepared,
+   fix it and retry. You can also remove the upload from the queue to edit the
+   saved draft.
+
+Drafts autosave on this device. Reopen them under **Continue editing**. Keep
+desktop files and gallery originals accessible until publication. Android shares
+are copied into private app storage, so sharing also works with temporary access
+from another app. Dismissing the Android destination picker saves the selection
+in the Inbox. Neither sharing nor autosaving publishes anything.
+
+In the picker, tap to select and hold to preview. On desktop, click to select
+and right-click to preview. During full-screen review, use the arrow keys to
+browse and **K** to toggle a pick. In the picker, choose **Done** to apply your
+choices. In a draft or the Inbox each choice saves immediately.
 
 ## How albums are stored
 
-Flat. One folder per album, inside whichever folder you point glickr at - the repo root for a
-dedicated album repo, or something like `assets/albums` inside a site repo:
+Each album is one folder. A mix of older and new files might look like this.
 
-```
-assets/albums/
-  cycling_trip/
-    0001.jpg        <- the first photo, and therefore the album's cover
-    0002.jpg
-    0003.mp4
-    album.json      <- one-line "summary" and per-item captions
-    album.md        <- optional long note, markdown, album page only
-  barcamp-days/
-    ...
+```text
+assets/albums/cycling_trip/
+  0001.jpg
+  video-b811f75b68b0e9d1.mp4
+  photo-83d804977ac0ff16.jpg
+  album.json
+  album.md
 ```
 
-The rules glickr follows, all of them ported from the site's own generator and covered by tests in
-[`test/album_conventions_test.dart`](test/album_conventions_test.dart):
+A site generator can read the following fields from `album.json`.
 
-| Rule | Why |
-|---|---|
-| Only `<folder>/<file>` paths count | The site ignores anything nested deeper |
-| The cover is the *first image* | There is no separate cover file. Images only - a video can't be a cover |
-| Files sort lexicographically | Filename order *is* display order |
-| New files are `0001.jpg`, `0002.mp4`, … | One number space, so photos and videos interleave correctly |
-| Four digits, not three | `"1000.jpg" < "999.jpg"` as strings - at three digits the 1000th photo jumps to the front |
-| `cycling_trip` renders as "Cycling Trip" | Underscores and hyphens become spaces, each word capitalized |
-| …but its URL is `/albums/cycling-trip/` | Jekyll slugifies underscores to hyphens |
+```json
+{
+  "summary": "Sunday ride to the lake",
+  "order": ["0001.jpg", "video-b811f75b68b0e9d1.mp4", "photo-83d804977ac0ff16.jpg"],
+  "cover": "photo-83d804977ac0ff16.jpg",
+  "items": {"0001.jpg": "Setting off at dawn"}
+}
+```
 
-A number is never reused. `album.json` carries a monotonic `next` counter that deleting a photo
-never lowers, so a future upload cannot inherit a deleted photo's caption.
+- **Order** lists filenames, including extensions. Ignore missing names and
+  duplicates, then append unlisted media in filename order. Albums without an
+  order use filename order throughout.
+- **Cover** names a photo. It stays in the gallery at its chosen position. A
+  missing or invalid cover falls back to the first photo in display order.
+  Video-only albums have no photo cover.
+- **Names** for new files use the first 16 characters of the prepared file’s
+  Git blob ID, extended if needed to avoid a collision. Identical prepared
+  files in one album reuse the existing filename, including a legacy name.
+  Changing the order or cover leaves media URLs and captions intact.
+- **Notes** live in an optional `album.md` alongside the media. The folder
+  `cycling_trip` becomes “Cycling Trip” at `/albums/cycling-trip/` on gapp.in.
 
-## Getting started
+Your site generator must read `order` and `cover` to display a custom layout.
+A generator that sorts only by filename will show a different sequence.
+See [the gapp.in Jekyll generator](https://github.com/ganeshapp/ganeshapp.github.io/blob/main/_plugins/albums.rb).
+
+## Setup
 
 ### 1. Sign in
 
-Choose **Sign in with GitHub**, approve the code on github.com, done. glickr ships with its own OAuth
-App client id, so there is nothing to register. A device-flow client id is public by design - there
-is no client secret, and getting a token still requires you to approve a code while signed in - so
-shipping it is safe.
-
-Fork builds can substitute their own:
+Choose **Sign in with GitHub** and approve the code on github.com. The app
+includes a public OAuth client ID. Forks can supply their own at build time.
 
 ```bash
 flutter build apk --release --dart-define=GITHUB_CLIENT_ID=Ov23li...
 ```
 
-glickr requests the `public_repo` scope - the narrowest one that can write files. It deliberately
-does *not* ask for `repo`, which would grant a photo app read/write access to every private
-repository you own.
+The GitHub sign-in requests `public_repo` access. For access limited to a
+single repository, use a fine-grained personal access token.
 
 ### 2. Point it at a repo and a folder
 
-Pick a repo, then pick the folder inside it that albums go in. Two shapes both work:
+Choose a public repository and branch. Leave the album folder at the root
+for a dedicated repository, or select a directory such as `assets/albums` in
+a site repository. The generator reads only files directly inside each album.
 
-- **A dedicated album repo** - pick the repo, leave the folder at the root.
-- **Your site repo** - pick e.g. `ganeshapp.github.io`, then browse to `assets/albums`. glickr only
-  ever touches paths under that folder, so the rest of your site is untouched.
-
-The repo must be **public**: photos are fetched over `raw.githubusercontent.com`, which serves
-public repositories only.
-
-### 3. Build and run
+### Building from source
 
 ```bash
 flutter pub get
@@ -107,110 +122,77 @@ dart run build_runner build --delete-conflicting-outputs
 flutter run
 ```
 
-Requires Flutter 3.29.3. Newer SDKs currently break `hive_generator` / `riverpod_generator`
-codegen, so the version is pinned in CI too.
+Use Flutter 3.29.3 to match the version pinned in CI.
 
 ## Desktop (macOS / Linux)
 
-Every GitHub release has desktop downloads next to the APKs.
+Find the DEB and DMG alongside the Android APKs on the
+[releases page](https://github.com/ganeshapp/glickr/releases).
 
-**Linux** (x64; Ubuntu 24.04, Debian 13, Fedora 40 or newer). On Ubuntu or Debian:
+**Linux** supports x64 on Ubuntu 24.04, Debian 13, Fedora 40 or newer. On Ubuntu
+or Debian, install the DEB with apt so dependencies are included.
 
 ```bash
-sudo apt install ./glickr-<version>-linux-x64.deb   # apt, not dpkg -i, so dependencies come too
+sudo apt install ./glickr-<version>-linux-x64.deb
 ```
 
 Elsewhere, extract `glickr-<version>-linux-x64.tar.gz` and run `glickr/glickr` (needs GTK 3,
 libsecret and FFmpeg with libx264 for video uploads). Staying signed in needs a Secret Service
 keyring like GNOME Keyring on Ubuntu or KWallet on KDE. Without one, glickr can't store your token.
 
-**macOS** 10.15 or newer, Apple silicon or Intel: open `glickr-<version>-macos.dmg` and drag
+On **macOS** 10.15 or newer (Apple silicon or Intel), open `glickr-<version>-macos.dmg` and drag
 glickr to Applications. The app is not notarized, so the first launch says Apple could not verify
 it. Close that, then open **System Settings → Privacy & Security** (on macOS 12 and earlier,
-**System Preferences → Security & Privacy**) and click **Open Anyway**. Or, in Terminal:
+**System Preferences → Security & Privacy**) and click **Open Anyway**.
+You may need to repeat this step after an update and approve keychain access.
 
-```bash
-xattr -dr com.apple.quarantine /Applications/glickr.app
-```
+### Working on desktop
 
-macOS re-checks an unnotarized app on every update: expect the Open Anyway step again, and one
-keychain "Always Allow" for glickr's sign-in item (there is only one).
-
-**What differs on desktop:**
-
-- **Drag and drop** photos and videos onto the album list or an open album. Review the selection
-  before uploading. You can also use **Add media** to choose a folder.
+- Drop photos and videos on the album list, an open album or a draft.
+  **Add media** also lets you choose files or a folder.
 - Both desktops accept JPEG, PNG and WebP photos and MP4, MOV and M4V videos. macOS also accepts
   HEIC and HEIF photos. You can mix videos with photos or upload videos on their own.
 - Videos are converted locally to MP4 using the selected quality preset. macOS uses Apple's
   built-in encoder. On Ubuntu, installing the DEB with apt also installs FFmpeg.
-- **Linux** opens published videos in your default player. Local clips show thumbnails during
-  selection and review. Published videos use a play icon in the album grid.
+- **Linux** opens clips in your default player. Local clips show thumbnails
+  during selection and review. Published videos use a play icon in the grid.
 - In the viewer, ← and → page and Esc closes. The album list has a Refresh button, and a
   right-click on an album or a photo does what a long-press does on the phone.
 
-**Uninstalling** leaves your data behind, as desktop apps do. Besides the app itself, glickr has
-two folders - `~/Library/Application Support/com.glickr.glickr` and `~/Library/Caches/com.glickr.glickr`
-on macOS, `~/.local/share/com.glickr.glickr` and `~/.cache/com.glickr.glickr` on Linux - and one
-sign-in item, `com.glickr.glickr` in the login keychain (Keychain Access) or in your keyring
-(Passwords and Keys, or KWalletManager). Delete those and nothing is left.
+Uninstalling the desktop app leaves local data and the sign-in entry behind.
+See [PRIVACY.md](PRIVACY.md) for their locations.
 
-Building locally: `flutter build macos` needs Xcode and CocoaPods; `flutter build linux` needs
-the packages the `desktop` job in [`ci.yml`](.github/workflows/ci.yml) installs.
+To build locally, use `flutter build macos` with Xcode and CocoaPods, or
+`flutter build linux` with the packages listed in [ci.yml](.github/workflows/ci.yml).
 
-## Showing summaries and captions on your site
+## How publishing works
 
-The summary and captions go into `album.json`, which most Jekyll album generators don't read - so
-they stay invisible on the website until you teach it to. The note in `album.md` belongs on the
-album page only. ganeshapp.github.io's
-[`_plugins/albums.rb`](https://github.com/ganeshapp/ganeshapp.github.io/blob/main/_plugins/albums.rb)
-is a complete generator that reads all three.
+glickr creates the media blobs first and saves each returned ID in the upload
+queue. It then uses the Git Data API to write a single tree and commit. If the
+branch moves, it rebuilds the changes against the latest tree and reuses
+uploaded blobs. The local media cache also uses blob IDs, so unchanged files
+can be reused across commits.
 
-## Design notes
+After a save, the home screen follows **Saved → Building → Live**. A build
+failure links to GitHub’s log. Checks pause after ten minutes. **Check again**
+resumes them, including after a restart. A status check never repeats a save.
 
-A few decisions that are load-bearing and non-obvious:
-
-**The Git Data API, not the Contents API.** The Contents API is one commit per file. Thirty photos
-would be thirty commits, thirty cache generations (so every *other* album's thumbnails miss cache
-thirty times), and thirty chances to leave an album half-written. glickr creates blobs, then
-one tree, then one commit, then moves the ref - so any number of files lands atomically, and
-renaming an album moves zero bytes because blob shas are content addresses.
-
-**Uploads resume because filenames are assigned late.** Each blob sha is persisted the instant it
-returns. If the branch moves while you're uploading, glickr rebuilds the tree against the new head
-and *renumbers* - it never re-uploads.
-
-**The byte cache is keyed on blob sha, not URL.** Media URLs are pinned to the head commit, which
-changes on every push to any album. Keying on the URL would re-download an entire album's
-thumbnails because one photo was added to a different one.
-
-**Photos are fetched from `raw.githubusercontent.com`, not a CDN.** jsDelivr is faster, but it
-refuses any GitHub "package" over 50 MB - and that limit is measured across the *whole repository*,
-which a site repo blows past quickly. The failure mode is a 403 and a blank grid with nothing to
-explain it. raw has no size limit and is fresh the instant a commit lands, so a just-uploaded photo
-is viewable immediately. jsDelivr is still selectable for a small dedicated album repo.
-
-**Albums are home, not your camera roll.** The concept sketch had the device gallery as the main
-screen. That makes the app a picker with a backend: it needs a permission dialog before it can draw
-a single pixel, it inverts the common flow (which is "add today's photos to yesterday's album"),
-and it gives a returning user a screen identical to their photo app.
+The gapp.in site provides a `deployment.json` file identifying the deployed
+commit and public pages. Other sites can use GitHub Pages deployment status.
+The GitHub API checks need **Actions** and **Deployments** read permissions.
 
 ## Cutting a release
 
 Bump `version:` in `pubspec.yaml`, add a `CHANGELOG.md` entry, bump the version line at the top
-of `PRIVACY.md` if it changed, then:
+of `PRIVACY.md` if it changed, then run the release script.
 
 ```bash
 tool/release.sh --upload
 ```
 
-That builds all four APKs a release ships - `arm64-v8a` for essentially every phone since 2017,
-`armeabi-v7a` for older 32-bit ones, `x86_64` for Intel emulators, and a `universal` catch-all -
-names them from `pubspec.yaml`, and prints the ABIs each one actually contains. Run it without
-`--upload` to stage them in `build/release/<version>/` without touching the tag.
-
-Do not publish `flutter build apk --release` output on its own: that is a single universal APK, and
-1.0.1 first shipped with only that, dropping the per-ABI downloads 1.0.0 had.
+The script builds four APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64` and
+`universal`). Omit `--upload` to stage them in `build/release/<version>/`
+without touching the tag.
 
 Publishing the release on GitHub runs
 [`desktop-release.yml`](.github/workflows/desktop-release.yml), which builds the macOS and Linux
@@ -221,38 +203,24 @@ them for an existing tag, run that workflow by hand from the Actions tab.
 
 - No iOS or Windows build.
 - Album repos must be public, so anything you upload is readable by anyone with the link.
-- GitHub Pages publishes at most 1 GB per site. glickr estimates size from current branch files and
-  pauses uploads at a conservative safety threshold. The built site can differ in size; the meter
-  excludes Git history. Deleting an album reduces current files and the next deployment, but old
-  versions remain in Git history.
-- Photos appear in upload order. There's no manual reordering, because the site sorts by filename.
-- Adding photos to an album with older, differently-named files puts the new ones *first*.
+- glickr estimates current file size on the selected branch. It warns at
+  800 MiB and blocks new media at 980 MiB. The built site can differ in size.
+  Deleting an album reduces current files. The estimate excludes Git history.
 - Renaming an album changes its web address and breaks old links.
 - Videos are re-encoded to H.264 MP4 and capped at 40 MB each. AVI can't be converted on Android.
 - Keep glickr open while uploading. If it's interrupted it resumes next launch.
 
 ## Privacy
 
-EXIF - including GPS coordinates - is stripped from every photo before upload, and the metadata
-boxes carrying a video's location are blanked. glickr talks only to
-`github.com`. It has no server of its own, no analytics, and no account. Your token lives in the
-Android keystore, the macOS login keychain or the Linux Secret Service keyring.
+A public album can be read by anyone. Git history can retain media and text
+after deletion. Before upload, glickr removes photo EXIF and clears MP4
+metadata boxes that commonly hold location details. Check the picture, audio
+and captions for anything private.
 
-Worth saying plainly: a public repo is public forever. Git history keeps a photo even after you
-delete it.
+Drafts and the Inbox stay on the device, including after sign-out. Discard
+drafts and empty the Inbox before handing the device to someone else.
+See [PRIVACY.md](PRIVACY.md) for details on local copies and network requests.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-## Deployment status
-
-After a successful save, the home screen follows **Saved → Building → Live**.
-Build failures keep the saved changes safe and offer a link to GitHub's build log.
-The last saved revision is remembered across restarts. Checks pause after ten minutes;
-**Check again** resumes them.
-
-For gapp.in, `deployment.json` identifies the deployed commit and Jekyll page URLs,
-so an old page returning HTTP 200 is not mistaken for the new version. Other sites
-can use GitHub Pages deployment status. Tokens need **Actions: Read** and
-**Deployments: Read** for those API checks. A status-check error never retries a save.
