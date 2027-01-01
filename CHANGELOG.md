@@ -7,6 +7,7 @@
 - Show preparation, upload and final saving separately. Tap an upload to stop and edit the draft before the final save.
 - Add shared media, desktop files or Inbox items to a queued album. Review and publish the additions separately when the current upload finishes.
 - Stop a timed-out desktop conversion so the next video can be prepared independently.
+- On Linux, retry uploads waiting for a connection even when NetworkManager is unavailable.
 
 ## 1.4.0 — 2027-01-01
 

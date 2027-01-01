@@ -7,6 +7,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/app_config.dart';
 import '../models/upload_job.dart';
+import '../platform.dart';
 import '../services/upload_service.dart';
 import 'albums_provider.dart';
 import 'config_provider.dart';
@@ -162,6 +163,11 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
   }
 
   void _wireTriggers() {
+    _lifecycle = AppLifecycleListener(onResume: process);
+    // On Linux the plugin connects to NetworkManager in an async onListen
+    // callback. A missing service throws outside both the stream and this
+    // try block. Retry waiting jobs on a timer instead, with no idle polling.
+    if (isLinux) return;
     try {
       _connectivity = Connectivity().onConnectivityChanged.listen(
         (results) {
@@ -175,7 +181,6 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
     } catch (_) {
       // Connectivity is an optimisation; the queue still drains on resume.
     }
-    _lifecycle = AppLifecycleListener(onResume: process);
   }
 
   void _reload() {
@@ -227,6 +232,7 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
   }
 
   Future<void> _drainQueue({required bool manual}) async {
+    _resumeTimer?.cancel();
     final config = ref.read(configNotifierProvider);
     if (config == null) return;
 
@@ -282,8 +288,7 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
             waitingReason: 'Waiting for Wi-Fi',
             clearActive: true,
           );
-          // The connectivity listener drains again when the transport changes,
-          // and no attempt was burned, so the batch is untouched.
+          _scheduleResume(null);
           return;
         }
 
@@ -395,7 +400,12 @@ class UploadQueueNotifier extends _$UploadQueueNotifier {
 
   void _scheduleResume(DateTime? retryAfter) {
     _resumeTimer?.cancel();
-    if (retryAfter == null) return;
+    if (retryAfter == null) {
+      if (isLinux) {
+        _resumeTimer = Timer(const Duration(minutes: 1), process);
+      }
+      return;
+    }
     final wait = retryAfter.difference(DateTime.now());
     if (wait.isNegative) return;
     _resumeTimer = Timer(wait + const Duration(seconds: 2), process);

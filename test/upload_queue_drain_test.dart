@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:glickr/core/models/app_config.dart';
@@ -66,6 +67,26 @@ void main() {
   });
 
   group('draining the queue', () {
+    testWidgets(
+      'Linux retries a waiting batch without NetworkManager and stops when cancelled',
+      (tester) async {
+        queue.batches['b1'] = batch('b1');
+        uploads.onRun =
+            (_) async => const UploadDeferred('Waiting for a connection');
+        container = boot();
+        final notifier = container.read(uploadQueueNotifierProvider.notifier);
+        // The wakelock platform call can take up to two seconds in tests.
+        await tester.pump(Duration.zero);
+        await tester.pump(const Duration(seconds: 5));
+        expect(uploads.runs, ['b1']);
+        await tester.pump(const Duration(seconds: 65));
+        expect(uploads.runs, ['b1', 'b1']);
+        await notifier.cancelBatch('b1');
+        await tester.pump(const Duration(minutes: 2));
+        expect(uploads.runs, ['b1', 'b1']);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.linux),
+    );
     test(
       'a manual retry attempts a permanently failing batch exactly once',
       () async {
